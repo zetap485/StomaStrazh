@@ -2,6 +2,7 @@ name: Windows x64
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', 'README.md', 'installer/**', '.github/workflows/package.yml']
   workflow_dispatch:
 
 permissions:
@@ -12,7 +13,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 18
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: msys2/setup-msys2@v2

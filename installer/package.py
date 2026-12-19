@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import os
 from pathlib import Path, PureWindowsPath
 import shutil
 import subprocess
@@ -86,6 +87,7 @@ def stage_app(build, prefix, engine, stage):
     for name in ("StomaStrazh.exe", "stomastrazh-cli.exe"):
         shutil.copyfile(build / name, stage / name)
     shutil.copytree(ROOT / "data", stage / "data")
+    shutil.copytree(ROOT / "tests" / "fixtures", stage / "tests" / "fixtures")
     deploy_runtime(stage, prefix)
     shutil.copytree(engine, stage / "engine")
     licenses = stage / "licenses"
@@ -123,10 +125,15 @@ def package(options):
         files = sorted(path for path in stage.rglob("*") if path.is_file())
         size = sum(path.stat().st_size for path in files)
         setup = folder / "StomaStrazh-Setup-x64.exe"
+        flag = "/" if os.name == "nt" else "-"
+        defines = {
+            "APPICON": ROOT / "resources/StomaStrazh.ico", "OUTPUT": setup, "VERSION": VERSION,
+            "SIZE_KB": size // 1024, "PAYLOAD": stage, "MANIFEST": manifest,
+        }
         subprocess.run([
-            options.makensis, "-V2", f"-DAPPICON={ROOT / 'resources/StomaStrazh.ico'}",
-            f"-DOUTPUT={setup}", f"-DVERSION={VERSION}", f"-DSIZE_KB={size // 1024}",
-            f"-DPAYLOAD={stage}", f"-DMANIFEST={manifest}", str(ROOT / "installer/setup.nsi"),
+            options.makensis, f"{flag}V2",
+            *(f"{flag}D{name}={value}" for name, value in defines.items()),
+            str(ROOT / "installer/setup.nsi"),
         ], check=True)
         portable = folder / "StomaStrazh-Portable-x64.zip"
         with zipfile.ZipFile(portable, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:

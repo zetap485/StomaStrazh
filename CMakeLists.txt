@@ -9,10 +9,6 @@ if(MSVC)
     add_compile_options(/utf-8 /W4)
 endif()
 
-if(MINGW)
-    add_link_options(-static-libgcc -static-libstdc++)
-endif()
-
 find_package(SQLite3 REQUIRED)
 if(NOT TARGET SQLite3::SQLite3)
     add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)

@@ -1,0 +1,56 @@
+name: Verify Windows installer
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Fetch and verify published assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Unexpected release tag' }
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern 'StomaStrazh-*' --pattern SHA256SUMS.txt
+          if ($LASTEXITCODE) { throw 'Release unavailable' }
+          $lines = Get-Content SHA256SUMS.txt
+          foreach ($file in 'StomaStrazh-Setup-x64.exe', 'StomaStrazh-Portable-x64.zip') {
+            $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+            if ($lines -notcontains "$hash  $file") { throw "Checksum mismatch for $file" }
+          }
+      - name: Test installation, engine, desktop, portable copy and uninstaller
+        shell: pwsh
+        run: |
+          function Invoke-CheckedProgram([string]$path, [string[]]$arguments) {
+            $process = Start-Process -FilePath $path -ArgumentList $arguments -PassThru -Wait
+            if ($process.ExitCode -ne 0) { throw "$path returned $($process.ExitCode)" }
+          }
+          $dir = "$env:LOCALAPPDATA\Programs\StomaStrazh"
+          Invoke-CheckedProgram '.\StomaStrazh-Setup-x64.exe' @('/S')
+          $env:STOMA_TEST_SCREEN = "$env:GITHUB_WORKSPACE\Home.png"
+          Invoke-CheckedProgram "$dir\StomaStrazh.exe" @('--smoke-test', '--load-engine')
+          Remove-Item Env:STOMA_TEST_SCREEN
+          Expand-Archive .\StomaStrazh-Portable-x64.zip -DestinationPath .\portable
+          Invoke-CheckedProgram '.\portable\StomaStrazh\StomaStrazh.exe' @('--smoke-test', '--load-engine')
+          Set-Content "$dir\user.txt" 'preserve'
+          Invoke-CheckedProgram "$dir\Uninstall.exe" @('/S')
+          if (Test-Path "$dir\StomaStrazh.exe") { throw 'Program still installed' }
+          if ((Get-Content "$dir\user.txt") -ne 'preserve') { throw 'Uninstall affected unrelated files' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-desktop
+          path: Home.png*
+          retention-days: 7
