@@ -49,16 +49,18 @@ jobs:
           if ($entry.InstallLocation -ne $dir -or $entry.DisplayVersion -ne $setup.ProductVersion) {
             throw 'Unexpected installation directory or version'
           }
-          $shell = New-Object -ComObject WScript.Shell
+          # WScript.Shell can return an empty target for Cyrillic .lnk names on en-US Windows.
+          $shell = New-Object -ComObject Shell.Application
           $folders = @('CommonPrograms', 'CommonDesktopDirectory')
           $links = foreach ($folder in $folders) {
-            $link = Join-Path ([Environment]::GetFolderPath($folder)) "$name.lnk"
+            $root = [Environment]::GetFolderPath($folder)
+            $link = Join-Path $root "$name.lnk"
             if (!(Test-Path -LiteralPath $link -PathType Leaf)) { throw "Shortcut missing in $folder" }
-            $shortcut = $shell.CreateShortcut($link)
-            if ($shortcut.TargetPath -ne "$dir\StomaStrazh.exe" -or $shortcut.Arguments) {
+            $shortcut = $shell.NameSpace($root).ParseName("$name.lnk").GetLink
+            if ($shortcut.Path -ne "$dir\StomaStrazh.exe" -or $shortcut.Arguments) {
               throw "Incorrect shortcut target in $folder"
             }
-            Write-Host "Verified $link -> $($shortcut.TargetPath)"
+            Write-Host "Verified $link -> $($shortcut.Path)"
             $link
           }
           $env:STOMA_TEST_SCREEN = "$env:GITHUB_WORKSPACE\Home.png"
