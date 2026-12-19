@@ -128,7 +128,7 @@ def package(options):
         flag = "/" if os.name == "nt" else "-"
         defines = {
             "APPICON": ROOT / "resources/StomaStrazh.ico", "OUTPUT": setup, "VERSION": VERSION,
-            "SIZE_KB": size // 1024, "PAYLOAD": stage, "MANIFEST": manifest,
+            "SIZE_KB": size // 1024, "PAYLOAD": stage / "*", "MANIFEST": manifest,
         }
         subprocess.run([
             options.makensis, f"{flag}V2",

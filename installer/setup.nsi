@@ -90,7 +90,7 @@ Section "Приложение и локальные базы" Core
   ${EndIf}
   !insertmacro RequireClosed
   SetOutPath "$INSTDIR"
-  File /r "${PAYLOAD}/*"
+  File /r "${PAYLOAD}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\СтомаСтраж.lnk" "$INSTDIR\StomaStrazh.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${NAME}"
