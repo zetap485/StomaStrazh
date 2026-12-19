@@ -15,7 +15,13 @@ struct Session {
 };
 
 struct Event {
-    std::string time, action, detail;
+    std::string time, action, detail, path, result, code, severity;
+    Id session = 0;
+};
+
+struct EventFilter {
+    // Inclusive local timestamps in SQLite format. Empty fields match all.
+    std::string since, until, action, result;
 };
 
 struct Quarantined {
@@ -39,12 +45,13 @@ public:
     std::vector<ScanResult> findings(Id id, int limit = 1000);
 
     void event(const std::string& action, const std::string& detail);
-    std::vector<Event> events(int limit = 1000);
-    void exportLog(const std::filesystem::path& target, bool json);
+    std::vector<Event> events(int limit = 1000, const EventFilter& filter = {});
+    void exportLog(const std::filesystem::path& target, bool json, const EventFilter& filter = {});
 
     Id quarantine(const ScanResult& result);
     std::vector<Quarantined> quarantineItems();
-    void restore(Id id);
+    void restore(Id id, const std::filesystem::path& destination = {});
+    static bool canRemove();
     void remove(Id id, bool confirmed);
 
 private:

@@ -12,6 +12,10 @@ using namespace stoma;
 
 namespace {
 
+fs::path utf8Path(const std::string& value) {
+    return fs::path(std::u8string(value.begin(), value.end()));
+}
+
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
@@ -62,6 +66,35 @@ void interruptedMove(const fs::path& database) {
                          nullptr, nullptr, nullptr) == SQLITE_OK, "simulate interrupted move");
 }
 
+void testLegacyJournal() {
+    TemporaryDirectory folder;
+    auto name = (folder.path / "history.sqlite").u8string();
+    sqlite3* raw = nullptr;
+    auto status = sqlite3_open(reinterpret_cast<const char*>(name.c_str()), &raw);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(raw, sqlite3_close);
+    require(status == SQLITE_OK, "open legacy journal");
+    require(sqlite3_exec(raw, "CREATE TABLE events(id INTEGER PRIMARY KEY,time TEXT,action TEXT,detail TEXT);"
+                               "INSERT INTO events VALUES(1,'2024-01-02 12:00:00','AV301','legacy.txt');",
+                         nullptr, nullptr, nullptr) == SQLITE_OK, "legacy schema");
+    {
+        Storage db(folder.path);
+        const auto events = db.events();
+        require(events.size() == 1 && events[0].detail == "legacy.txt" && events[0].path == "legacy.txt" &&
+                events[0].code == "AV301" && events[0].result == "ERROR", "legacy row lost");
+        db.event("AV401", "confidential update details");
+        auto notes = db.events();
+        require(notes[0].code == "AV401" && notes[0].severity == "ERROR", "update failure missing");
+    }
+    sqlite3_stmt* statement = nullptr;
+    require(sqlite3_prepare_v2(raw, "SELECT code,message FROM diagnostics", -1, &statement, nullptr) == SQLITE_OK,
+            "missing diagnostic log");
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> log(statement, sqlite3_finalize);
+    require(sqlite3_step(statement) == SQLITE_ROW &&
+            std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "AV401" &&
+            std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 1))).find("confidential") ==
+                std::string::npos, "unsafe diagnostic log");
+}
+
 void testStorage() {
     TemporaryDirectory folder;
     auto state = folder.path / "state";
@@ -91,10 +124,27 @@ void testStorage() {
         require(findings.size() == 1 && findings.front().heuristicScore == 55 &&
                 findings.front().path == file, "findings beyond the first page lost");
         db.event("test", "=a,\"b\"\n\\c");
+        auto detected = db.events(1, {{}, {}, "Анализ файла", "SUSPICIOUS"});
+        require(detected.size() == 1 && detected[0].session == session &&
+                detected[0].code == "AV200" && detected[0].severity == "WARN" &&
+                utf8Path(detected[0].path) == file, "structured finding or filter failure");
+        require(db.events(5, {{}, {}, "Проверка", "SUSPICIOUS"}).empty(), "event filter mismatch");
+        require(db.events(5, {"2099-12-31 23:59:59", {}, {}, {}}).empty(), "lower bound ignored");
+        require(db.events(5, {{}, "2000-01-01 00:00:00", {}, {}}).empty(), "upper bound ignored");
+        EventFilter filter{detected[0].time, detected[0].time, "Анализ файла", "SUSPICIOUS"};
+        const auto filtered = folder.path / "filtered.json";
+        db.exportLog(filtered, true, filter);
+        const auto report = read(filtered);
+        require(report.find(R"("result":"SUSPICIOUS")") != std::string::npos &&
+                report.find(R"("path":)") != std::string::npos &&
+                report.find("AV100") == std::string::npos && report.find("AV200") != std::string::npos,
+                "filtered JSON mismatch");
         db.exportLog(json, true);
         db.exportLog(csv, false);
         mustFail([&] { db.exportLog(csv, true); });
         require(read(json).find("\\\"b\\\"\\u000a\\\\c") != std::string::npos, "JSON escaping");
+        require(read(csv).find("path,result,code,severity,session_id") != std::string::npos,
+                "missing CSV fields");
         require(read(csv).find("'=a,\"\"b\"\"") != std::string::npos, "CSV escaping");
         require(read(json).find(contents) == std::string::npos &&
                 read(csv).find(contents) == std::string::npos, "file contents leaked");
@@ -142,9 +192,36 @@ void testStorage() {
         auto second = db.quarantine(result);
         mustFail([&] { db.remove(second, false); });
         require(db.quarantineItems().size() == 1, "deleted without confirmation");
-        db.remove(second, true);
-        require(db.quarantineItems().empty() && fs::is_empty(state / "Quarantine"), "deletion failed");
-        mustFail([&] { db.restore(second); });
+        if (Storage::canRemove()) {
+            db.remove(second, true);
+            require(db.quarantineItems().empty() && fs::is_empty(state / "Quarantine"), "deletion failed");
+            mustFail([&] { db.restore(second); });
+        } else {
+            mustFail([&] { db.remove(second, true); });
+            db.restore(second);
+        }
+
+        write(file, contents);
+        auto alternate = db.quarantine(result);
+        write(file, "existing");
+        auto target = folder.path / fs::path(u8"восстановлено.txt");
+        mustFail([&] { db.restore(alternate, "relative.txt"); });
+        mustFail([&] { db.restore(alternate, state / "Quarantine" / "unsafe.txt"); });
+        mustFail([&] { db.restore(alternate, folder.path / ".." / "unsafe.txt"); });
+        mustFail([&] { db.restore(alternate, file); });
+#ifndef _WIN32
+        auto redirect = folder.path / "link";
+        fs::create_directory_symlink(folder.path, redirect);
+        mustFail([&] { db.restore(alternate, redirect / "unsafe.txt"); });
+        fs::create_symlink(target, folder.path / "dangling");
+        mustFail([&] { db.restore(alternate, folder.path / "dangling"); });
+#endif
+        db.restore(alternate, target);
+        require(read(target) == contents && read(file) == "existing" && db.quarantineItems().empty(),
+                "unsafe alternate restore");
+        auto restored = db.events(1);
+        require(restored[0].result == "RESTORED" && utf8Path(restored[0].path) == target,
+                "wrong destination in journal");
 
         for (auto size : {0, 2 * 1024 * 1024 + 17}) {
             std::string bytes(size, '\0');
@@ -162,6 +239,7 @@ void testStorage() {
 
 int main() {
     try {
+        testLegacyJournal();
         testStorage();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

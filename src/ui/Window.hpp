@@ -9,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -48,6 +49,7 @@ public:
     void launch(bool hidden);
 
 private:
+    friend struct ControlTest;
     enum Page { Home, Scan, Quarantine, Journal, Protection, Updates, PageCount };
     struct Job {
         QString name;
@@ -67,7 +69,14 @@ private:
     std::condition_variable_any pauseCondition_;
     std::atomic_bool paused_{false};
     std::jthread scanWorker_, updateWorker_, fileWorker_;
-    std::optional<Job> scheduled_, requested_;
+    std::deque<Job> scheduled_;
+    std::optional<Job> requested_;
+    EventFilter eventFilter_;
+    int localVersion_ = 0;
+    QTableWidget* scheduleTable_ = nullptr;
+    QLabel* localState_ = nullptr;
+    QPushButton* installLocal_ = nullptr;
+    QSpinBox* threshold_ = nullptr;
     QSet<QString> pending_;
     QString monitorError_, updateError_, localError_;
     std::vector<Session> sessions_;
@@ -85,9 +94,9 @@ private:
     QPushButton *quick_, *pause_, *stop_, *isolate_, *restore_, *remove_, *update_, *details_;
     QWidget* choices_;
     QTableWidget *hits_, *quarantine_, *history_, *events_;
-    QCheckBox *watch_, *scheduledScan_, *autoUpdate_, *autoStart_, *notifications_;
-    QTimeEdit* time_;
-    QLineEdit* schedulePath_;
+    QCheckBox *watch_, *autoUpdate_, *autoStart_, *notifications_;
+    void schedulePage(QVBoxLayout* page);
+    void installPackage();
     QSpinBox* workers_;
     QListWidget *roots_, *exclusions_;
     QTimer* queueTimer_;

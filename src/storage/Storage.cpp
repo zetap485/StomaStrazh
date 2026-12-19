@@ -72,7 +72,7 @@ public:
     ~Statement() { sqlite3_finalize(query_); }
 
     void bind(int index, std::string_view value) {
-        check(sqlite3_bind_text64(query_, index, value.data(), value.size(), SQLITE_TRANSIENT, SQLITE_UTF8));
+        check(sqlite3_bind_text64(query_, index, value.empty() ? "" : value.data(), value.size(), SQLITE_TRANSIENT, SQLITE_UTF8));
     }
     void bind(int index, Id value) { check(sqlite3_bind_int64(query_, index, value)); }
     void real(int index, double value) { check(sqlite3_bind_double(query_, index, value)); }
@@ -93,6 +93,27 @@ public:
         int code = sqlite3_step(query_);
         sqlite3_reset(query_);
         if (code != SQLITE_DONE) check(code);
+    }
+};
+
+// Apply the same predicates before the display limit and during full export.
+class EventQuery : public Statement {
+    static std::string sql(const EventFilter& filter, bool ascending) {
+        std::string query = "SELECT time,action,detail,path,result,code,severity,session_id FROM events WHERE 1";
+        if (!filter.since.empty()) query += " AND time>=?1";
+        if (!filter.until.empty()) query += " AND time<=?2";
+        if (!filter.action.empty()) query += " AND action=?3";
+        if (!filter.result.empty()) query += " AND result=?4";
+        return query + (ascending ? " ORDER BY id LIMIT ?5" : " ORDER BY id DESC LIMIT ?5");
+    }
+public:
+    EventQuery(sqlite3* db, const EventFilter& filter, int limit, bool ascending = false)
+        : Statement(db, sql(filter, ascending).c_str()) {
+        bind(1, filter.since);
+        bind(2, filter.until);
+        bind(3, filter.action);
+        bind(4, filter.result);
+        bind(5, limit);
     }
 };
 
@@ -131,6 +152,7 @@ void checkPath(const fs::path& path) {
 #ifndef _WIN32
 void verify(const fs::path& path, const std::string& digest) {
     checkPath(path);
+    if (!fs::is_regular_file(fs::symlink_status(path))) throw Error("Ожидается обычный файл.");
     if (sha256File(path) != digest)
         throw Error("Контрольная сумма изменилась. Требуется повторная проверка.");
 }
@@ -410,11 +432,37 @@ struct Storage::Impl {
         buffered = 0;
     }
 
-    void log(const std::string& action, const std::string& detail) {
-        Statement statement(db(), "INSERT INTO events(action,detail) VALUES(?,?)");
+    void log(std::string_view action, std::string_view detail, std::string_view result = "OK",
+             std::string_view path = {}, std::string_view code = {},
+             std::string_view severity = "INFO", Id session = 0) {
+        Statement statement(db(), "INSERT INTO events(action,detail,result,path,code,severity,session_id)"
+                                  " VALUES(?,?,?,?,?,?,nullif(?,0))");
         statement.bind(1, action);
         statement.bind(2, detail);
+        statement.bind(3, result);
+        statement.bind(4, path);
+        statement.bind(5, code);
+        statement.bind(6, severity);
+        statement.bind(7, session);
         statement.execute();
+
+        // Separate technical log. Never copy free text, filenames or file data.
+        if (severity == "ERROR" || code == "AV500") {
+            std::string_view message = "Ошибка приложения";
+            if (code == "AV300") message = "Ошибка чтения файла";
+            if (code == "AV301") message = "Ошибка операции карантина";
+            if (code == "AV302") message = "Ошибка базы сигнатур";
+            if (code == "AV303") message = "Ошибка движка ClamAV";
+            if (code == "AV401") message = "Ошибка проверки обновления";
+            if (code == "AV500") message = "Мониторинг недоступен";
+            Statement trace(db(), "INSERT INTO diagnostics(code,message,session_id) VALUES(?,?,nullif(?,0))");
+            const bool valid = code.size() == 5 && code.starts_with("AV") &&
+                               code.find_first_not_of("0123456789", 2) == std::string_view::npos;
+            trace.bind(1, valid ? code : "");
+            trace.bind(2, message);
+            trace.bind(3, session);
+            trace.execute();
+        }
     }
 
     struct Item : Quarantined {
@@ -478,6 +526,9 @@ struct Storage::Impl {
             CREATE TABLE IF NOT EXISTS events(
                 id INTEGER PRIMARY KEY, time TEXT DEFAULT(datetime('now','localtime')),
                 action TEXT NOT NULL, detail TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS diagnostics(
+                id INTEGER PRIMARY KEY, time TEXT DEFAULT(datetime('now','localtime')),
+                code TEXT, message TEXT NOT NULL, session_id INTEGER);
             CREATE TABLE IF NOT EXISTS quarantine(
                 id INTEGER PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL, reason TEXT NOT NULL,
                 time TEXT DEFAULT(datetime('now','localtime')), name TEXT NOT NULL UNIQUE, state TEXT NOT NULL);
@@ -490,6 +541,23 @@ struct Storage::Impl {
                 errors=(SELECT count(*) FROM scan_items WHERE session_id=scan_sessions.id AND status='ERROR')
                 WHERE finished IS NULL;
         )");
+        // Preserve the original events and comments. Older rows may lack structured fields.
+        if (sqlite3_table_column_metadata(raw, nullptr, "events", "path", nullptr, nullptr,
+                                          nullptr, nullptr, nullptr) != SQLITE_OK) {
+            exec(R"(
+                BEGIN IMMEDIATE;
+                ALTER TABLE events ADD COLUMN path TEXT DEFAULT '';
+                ALTER TABLE events ADD COLUMN result TEXT DEFAULT '';
+                ALTER TABLE events ADD COLUMN code TEXT DEFAULT '';
+                ALTER TABLE events ADD COLUMN severity TEXT DEFAULT 'INFO';
+                ALTER TABLE events ADD COLUMN session_id INTEGER;
+                UPDATE events SET code=action WHERE action GLOB 'AV[0-9][0-9][0-9]';
+                UPDATE events SET result='ERROR', severity='ERROR' WHERE code IN ('AV301','AV302','AV401');
+                UPDATE events SET path=detail WHERE action IN ('Карантин','Восстановлено','Удалено из карантина','AV301');
+                COMMIT;
+            )");
+        }
+        exec("CREATE INDEX IF NOT EXISTS events_time ON events(time)");
         Statement pending(raw, "SELECT id FROM quarantine WHERE state IN ('moving','restoring','deleting')");
         while (pending.next()) {
             recover(pending.number(0));
@@ -539,7 +607,7 @@ Id Storage::beginScan(const std::string& type) {
     start.bind(1, type);
     start.execute();
     Id id = sqlite3_last_insert_rowid(impl_->db());
-    impl_->log("AV100", type);
+    impl_->log("Проверка", type, "STARTED", {}, "AV100", "INFO", id);
     return id;
 }
 
@@ -557,14 +625,21 @@ void Storage::record(Id id, const ScanResult& r) {
     q.bind(7, r.code);
     q.bind(8, r.heuristicScore);
     q.execute();
-    if (r.status != ScanStatus::Clean)
-        impl_->log(std::string(statusName(r.status)) + " " + r.code, path + " " + r.threatName + " " + r.reason);
+    if (r.status != ScanStatus::Clean) {
+        const auto severity = r.status == ScanStatus::Threat ? "ALERT" :
+                              r.status == ScanStatus::Suspicious ? "WARN" :
+                              r.status == ScanStatus::Error ? "ERROR" : "INFO";
+        auto detail = r.threatName;
+        if (!detail.empty() && !r.reason.empty()) detail += " · ";
+        detail += r.reason;
+        impl_->log("Анализ файла", detail, statusName(r.status), path, r.code, severity, id);
+    }
     if (++impl_->buffered >= 256) impl_->flush();
 }
 
 void Storage::finishScan(Id id, const ScanSummary& summary) {
     std::lock_guard lock(impl_->mutex);
-    const char* status = summary.interrupted ? "Прервана" : (summary.errors ? "Завершена с ошибками" : "Завершена");
+    const char* status = summary.interrupted ? "Прервана пользователем" : (summary.errors ? "Завершена с ошибками" : "Завершена");
     Statement q(impl_->db(), "UPDATE scan_sessions SET finished=datetime('now','localtime'),status=?,"
                              "scanned=?,threats=?,suspicious=?,skipped=?,errors=?,duration=? WHERE id=?");
     q.bind(1, status);
@@ -576,7 +651,8 @@ void Storage::finishScan(Id id, const ScanSummary& summary) {
     q.real(7, summary.durationSeconds);
     q.bind(8, id);
     q.execute();
-    impl_->log("AV101", std::string(status) + ". Проверено файлов: " + std::to_string(summary.scanned));
+    impl_->log("Проверка", std::string(status) + ". Проверено файлов: " + std::to_string(summary.scanned),
+               summary.interrupted ? "CANCELLED" : summary.errors ? "PARTIAL" : "OK", {}, "AV101", "INFO", id);
     impl_->flush();
 }
 
@@ -594,7 +670,7 @@ std::vector<Session> Storage::sessions(int limit) {
         item.summary.skipped = rows.number(8);
         item.summary.errors = rows.number(9);
         item.summary.durationSeconds = rows.decimal(10);
-        item.summary.interrupted = item.status == "Прервана";
+        item.summary.interrupted = item.status == "Прервана" || item.status == "Прервана пользователем";
         values.push_back(std::move(item));
     }
     return values;
@@ -605,39 +681,48 @@ std::vector<ScanResult> Storage::findings(Id id, int limit) { return impl_->read
 
 void Storage::event(const std::string& action, const std::string& detail) {
     std::lock_guard lock(impl_->mutex);
-    impl_->log(action, detail);
+    if (action == "AV302" || action == "AV401")
+        impl_->log("Базы", detail, "ERROR", {}, action, "ERROR");
+    else if (action == "AV400" || action == "ClamAV")
+        impl_->log("Базы", detail, "OK", {}, action == "AV400" ? action : "");
+    else if (action == "AV500")
+        impl_->log("Мониторинг", detail, "DISABLED", {}, action, "WARN");
+    else
+        impl_->log(action, detail);
 }
 
-std::vector<Event> Storage::events(int limit) {
+std::vector<Event> Storage::events(int limit, const EventFilter& filter) {
     std::lock_guard lock(impl_->mutex);
-    Statement rows(impl_->db(), "SELECT time,action,detail FROM events ORDER BY id DESC LIMIT ?");
-    rows.bind(1, limit);
+    EventQuery rows(impl_->db(), filter, limit);
     std::vector<Event> values;
-    while (rows.next()) values.push_back({rows.text(0), rows.text(1), rows.text(2)});
+    while (rows.next())
+        values.push_back({rows.text(0), rows.text(1), rows.text(2), rows.text(3),
+                          rows.text(4), rows.text(5), rows.text(6), rows.number(7)});
     return values;
 }
 
-void Storage::exportLog(const fs::path& target, bool json) {
+void Storage::exportLog(const fs::path& target, bool json, const EventFilter& filter) {
     std::lock_guard lock(impl_->mutex);
     auto temporary = target.parent_path() / (randomName() + ".partial");
     try {
         std::ofstream out;
         out.exceptions(std::ios::failbit | std::ios::badbit);
         out.open(temporary, std::ios::binary);
-        out << (json ? "[\n" : "\xEF\xBB\xBFtime,action,detail\r\n");
-        Statement rows(impl_->db(), "SELECT time,action,detail FROM events ORDER BY id");
+        out << (json ? "[\n" : "\xEF\xBB\xBFtime,action,detail,path,result,code,severity,session_id\r\n");
+        EventQuery rows(impl_->db(), filter, -1, true);
+        constexpr const char* fields[] = {"time", "action", "detail", "path", "result", "code", "severity"};
         bool first = true;
         while (rows.next()) {
-            if (json) {
-                if (!first) out << ",\n";
-                first = false;
-                out << "{\"time\":" << quote(rows.text(0), true)
-                    << ",\"action\":" << quote(rows.text(1), true)
-                    << ",\"detail\":" << quote(rows.text(2), true) << "}";
-            } else {
-                out << quote(rows.text(0), false) << ',' << quote(rows.text(1), false)
-                    << ',' << quote(rows.text(2), false) << "\r\n";
+            if (json) out << (first ? "{" : ",\n{");
+            first = false;
+            for (int i = 0; i < 7; ++i) {
+                if (json) out << '"' << fields[i] << "\":";
+                out << quote(rows.text(i), json) << ',';
             }
+            if (json) out << "\"session_id\":";
+            if (rows.number(7)) out << rows.number(7);
+            else if (json) out << "null";
+            out << (json ? "}" : "\r\n");
         }
         if (json) out << "\n]\n";
         out.close();
@@ -667,10 +752,10 @@ Id Storage::quarantine(const ScanResult& result) {
     try {
         transfer(source, impl_->vault / (name + ".qtn"), result.sha256, false);
         impl_->state(id, "held");
-        impl_->log("Карантин", path);
+        impl_->log("Карантин", result.threatName.empty() ? result.reason : result.threatName, "QUARANTINED", path);
     } catch (...) {
         impl_->recover(id);
-        impl_->log("AV301", path);
+        impl_->log("Карантин", "Не удалось изолировать объект", "ERROR", path, "AV301", "ERROR");
         throw;
     }
     return id;
@@ -685,24 +770,50 @@ std::vector<Quarantined> Storage::quarantineItems() {
     return items;
 }
 
-void Storage::restore(Id id) {
+void Storage::restore(Id id, const fs::path& destination) {
     std::lock_guard lock(impl_->mutex);
     impl_->flush();
     auto item = impl_->item(id);
     impl_->state(id, "restoring");
     try {
-        transfer(item.container, item.path, item.sha256, true);
+        const auto& target = destination.empty() ? item.path : destination;
+        checkPath(target);
+        if (target.native().find(fs::path::value_type{}) != fs::path::string_type::npos)
+            throw Error("Недопустимый путь восстановления.");
+#ifdef _WIN32
+        if (target.root_name().native().size() != 2 || target.relative_path().native().find(L':') != std::wstring::npos)
+            throw Error("Выберите обычный файл на локальном диске.");
+#endif
+        for (auto parent = target.parent_path(); ; parent = parent.parent_path()) {
+            if (fs::equivalent(parent, impl_->vault.parent_path()))
+                throw Error("Выберите папку за пределами каталога данных приложения.");
+            if (!parent.has_relative_path()) break;
+        }
+        transfer(item.container, target, item.sha256, true);
         impl_->state(id, "closed");
-        impl_->log("Восстановлено", utf8(item.path));
+        impl_->log("Карантин", "Исходный путь " + utf8(item.path), "RESTORED", utf8(target));
     } catch (...) {
         impl_->recover(id);
-        impl_->log("AV301", utf8(item.path));
+        impl_->log("Карантин", "Ошибка восстановления", "ERROR", utf8(item.path), "AV301", "ERROR");
         throw;
     }
 }
 
+bool Storage::canRemove() {
+#ifdef _WIN32
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(sid);
+    BOOL member = FALSE;
+    return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size) &&
+           CheckTokenMembership(nullptr, sid, &member) && member;
+#else
+    return true;
+#endif
+}
+
 void Storage::remove(Id id, bool confirmed) {
     if (!confirmed) throw Error("Удаление требует подтверждения.");
+    if (!canRemove()) throw Error("Удалять объекты из карантина может только администратор.");
     std::lock_guard lock(impl_->mutex);
     impl_->flush();
     auto item = impl_->item(id);
@@ -718,10 +829,10 @@ void Storage::remove(Id id, bool confirmed) {
         if (!fs::remove(item.container)) throw Error("Не удалось удалить объект карантина.");
 #endif
         impl_->state(id, "closed");
-        impl_->log("Удалено из карантина", utf8(item.path));
+        impl_->log("Карантин", "Удалено из карантина", "DELETED", utf8(item.path));
     } catch (...) {
         impl_->recover(id);
-        impl_->log("AV301", utf8(item.path));
+        impl_->log("Карантин", "Ошибка удаления", "ERROR", utf8(item.path), "AV301", "ERROR");
         throw;
     }
 }

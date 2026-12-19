@@ -32,6 +32,13 @@ void addRow(QTableWidget* view, const QStringList& fields) {
     }
 }
 
+static const QMap<QString, QString> resultLabels{
+    {"STARTED", "Запущена"}, {"OK", "Успешно"}, {"PARTIAL", "С ошибками"},
+    {"CANCELLED", "Прервана"}, {"THREAT", "Угроза"}, {"SUSPICIOUS", "Подозрение"},
+    {"ERROR", "Ошибка"}, {"SKIPPED", "Пропущено"}, {"DISABLED", "Отключено"},
+    {"QUARANTINED", "Изолировано"}, {"RESTORED", "Восстановлено"}, {"DELETED", "Удалено"}
+};
+
 void Window::journalPage() {
     auto* layout = card(pages_[Journal], 1);
     auto* actions = new QHBoxLayout;
@@ -47,11 +54,67 @@ void Window::journalPage() {
     history_->setColumnWidth(4, 70);
     history_->setColumnWidth(5, 68);
     history_->horizontalHeaderItem(5)->setToolTip("Число подозрительных файлов");
-    events_ = table({"Время", "Событие", "Подробности"}, 2);
-    events_->setColumnWidth(0, 170);
-    events_->setColumnWidth(1, 160);
+    auto* journal = new QWidget;
+    auto* pane = new QVBoxLayout(journal);
+    auto* dates = new QHBoxLayout;
+    auto dateField = [&](QString title, QTime time) {
+        auto* enabled = new QCheckBox(title);
+        auto* field = new QDateTimeEdit(QDateTime(QDate::currentDate(), time));
+        field->setCalendarPopup(true);
+        field->setDisplayFormat("dd.MM.yyyy HH:mm:ss");
+        field->setEnabled(false);
+        connect(enabled, &QCheckBox::toggled, field, &QDateTimeEdit::setEnabled);
+        dates->addWidget(enabled);
+        dates->addWidget(field);
+        return std::pair{enabled, field};
+    };
+    const auto from = dateField("С", QTime(0, 0));
+    const auto to = dateField("По", QTime(23, 59, 59));
+    dates->addStretch();
+    pane->addLayout(dates);
+    auto* filters = new QHBoxLayout;
+    auto* action = new QComboBox;
+    action->addItem("Все события");
+    for (const auto& name : {"Проверка", "Анализ файла", "Карантин", "Базы", "Мониторинг",
+                             "Настройки", "Изменены исключения"})
+        action->addItem(name, name);
+    auto* result = new QComboBox;
+    result->addItem("Все результаты");
+    for (auto it = resultLabels.cbegin(); it != resultLabels.cend(); ++it)
+        result->addItem(it.value(), it.key());
+    filters->addWidget(action, 1);
+    filters->addWidget(result, 1);
+    filters->addWidget(button("Применить", [this, from, to, action, result] {
+        auto timestamp = [](const auto& input) {
+            return input.first->isChecked()
+                ? input.second->dateTime().toString("yyyy-MM-dd HH:mm:ss").toStdString() : std::string{};
+        };
+        EventFilter filter{timestamp(from), timestamp(to), action->currentData().toString().toStdString(),
+                           result->currentData().toString().toStdString()};
+        if (!filter.until.empty() && filter.since > filter.until) {
+            inform(this, "Начало периода должно быть раньше его окончания.");
+            return;
+        }
+        eventFilter_ = std::move(filter);
+        refresh();
+    }));
+    filters->addWidget(button("Сбросить", [this, from, to, action, result] {
+        from.first->setChecked(false);
+        to.first->setChecked(false);
+        action->setCurrentIndex(0);
+        result->setCurrentIndex(0);
+        eventFilter_ = {};
+        refresh();
+    }));
+    pane->addLayout(filters);
+    events_ = table({"Время", "Событие", "Результат", "Путь", "Комментарий"}, 3);
+    events_->setColumnWidth(0, 172);
+    events_->setColumnWidth(1, 128);
+    events_->setColumnWidth(2, 130);
+    events_->setColumnWidth(4, 135);
+    pane->addWidget(events_, 1);
     tabs->addTab(history_, "Проверки");
-    tabs->addTab(events_, "События");
+    tabs->addTab(journal, "События");
     layout->addWidget(tabs, 1);
     auto* footer = new QHBoxLayout;
     footer->addWidget(historyHint_ = label("", "hint"), 1);
@@ -76,9 +139,11 @@ void Window::journalPage() {
     });
     connect(events_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
         inform(this, events_->item(row, 0)->text() + "  " + events_->item(row, 1)->text()
-               + "\n\n" + events_->item(row, 2)->text());
+               + "  ·  " + events_->item(row, 2)->text()
+               + "\n" + events_->item(row, 0)->data(Qt::UserRole).toString()
+               + "\n\n" + events_->item(row, 3)->text() + "\n" + events_->item(row, 4)->text());
     });
-    layout->addWidget(label("Последние 100 проверок и 1 000 событий. Экспорт сохраняет весь журнал событий.", "hint"));
+    layout->addWidget(label("До 100 проверок и 1 000 событий. Экспорт включает все события по применённым фильтрам.", "hint"));
 }
 
 void Window::quarantinePage() {
@@ -86,8 +151,9 @@ void Window::quarantinePage() {
     auto* actions = new QHBoxLayout;
     actions->addWidget(label("Изолированные файлы", "title"), 1);
     actions->addWidget(restore_ = button("Восстановить", [this] { recover(false); }));
-    actions->addWidget(remove_ = button("Удалить навсегда", [this] { recover(true); }, "danger"));
+    actions->addWidget(remove_ = button("Удалить из карантина", [this] { recover(true); }, "danger"));
     layout->addLayout(actions);
+    if (!Storage::canRemove()) remove_->setToolTip("Требуются права администратора Windows.");
     layout->addWidget(quarantine_ = table({"Дата", "Исходный путь", "Причина"}, 1), 1);
     quarantine_->setColumnWidth(0, 170);
     quarantine_->setColumnWidth(2, 220);
@@ -96,7 +162,7 @@ void Window::quarantinePage() {
         const int row = quarantine_->currentRow();
         bool available = row >= 0 && row < static_cast<int>(isolated_.size()) && !busy_ && !managing_;
         restore_->setEnabled(available);
-        remove_->setEnabled(available);
+        remove_->setEnabled(available && Storage::canRemove());
     });
     connect(quarantine_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
         if (managing_ || row < 0 || row >= static_cast<int>(isolated_.size())) return;
@@ -144,8 +210,16 @@ void Window::refresh() {
                 history_->setCurrentCell(row, 0);
             }
             events_->setRowCount(0);
-            for (const auto& event : storage_.events())
-                addRow(events_, {text(event.time), text(event.action), text(event.detail)});
+            for (const auto& event : storage_.events(1000, eventFilter_)) {
+                const auto result = text(event.result);
+                addRow(events_, {text(event.time), text(event.action), resultLabels.value(result, result),
+                                 text(event.path), text(event.detail)});
+                auto meta = text(event.severity) + "  " + text(event.code);
+                if (event.session) meta += "  ·  Проверка № " + QString::number(event.session);
+                auto* cell = events_->item(events_->rowCount() - 1, 0);
+                cell->setData(Qt::UserRole, meta);
+                cell->setToolTip(meta);
+            }
         }
         if (stack_->currentIndex() == Quarantine) {
             quarantine_->setRowCount(0);
@@ -248,12 +322,27 @@ void Window::recover(bool permanently) {
     const auto item = isolated_[row];
     if (permanently) {
         if (!confirm(this, "Безвозвратно удалить файл из карантина?\n\n" + displayPath(item.path),
-                     "Удалить навсегда")) return;
+                     "Удалить из карантина")) return;
         manage("Файл удалён из карантина.", [this, id = item.id] { storage_.remove(id, true); });
     } else {
-        if (!confirm(this, "Вернуть файл на исходное место? Восстанавливайте только файлы, которым доверяете.\n\n"
-                     + displayPath(item.path), "Восстановить")) return;
-        manage("Файл восстановлен.", [this, id = item.id] { storage_.restore(id); });
+        QString target = displayPath(item.path);
+        QFileInfo info(target);
+        if (info.exists() || info.isSymLink() || !info.dir().exists()) {
+            if (!confirm(this, "Исходный путь занят или недоступен. Выберите новое имя или папку.\n\n"
+                         + target, "Выбрать путь")) return;
+            target = QFileDialog::getSaveFileName(this, "Восстановить под новым именем", target,
+                "Все файлы (*)", nullptr, QFileDialog::DontConfirmOverwrite | QFileDialog::DontResolveSymlinks);
+            if (target.isEmpty()) return;
+            if (QFileInfo::exists(target) || QFileInfo(target).isSymLink()) {
+                inform(this, "Это имя уже занято. Файл остаётся в карантине.");
+                return;
+            }
+        }
+        if (!confirm(this, "Восстановить файл? Доверяйте только проверенным источникам.\n\n"
+                     + target, "Восстановить")) return;
+        manage("Файл восстановлен. Повторите проверку.", [this, id = item.id, path = filePath(target)] {
+            storage_.restore(id, path);
+        });
     }
 }
 
@@ -263,7 +352,9 @@ void Window::exportJournal(bool json) {
     const auto file = QFileDialog::getSaveFileName(this, "Сохранить журнал под новым именем", name,
                                                   json ? "JSON (*.json)" : "CSV (*.csv)");
     if (file.isEmpty()) return;
-    manage("Журнал сохранён.", [this, path = filePath(file), json] { storage_.exportLog(path, json); });
+    manage("Журнал сохранён.", [this, path = filePath(file), json, filter = eventFilter_] {
+        storage_.exportLog(path, json, filter);
+    });
 }
 
 } // namespace stoma::ui

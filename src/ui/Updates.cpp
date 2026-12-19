@@ -1,4 +1,5 @@
 #include "Window.hpp"
+#include <stoma/LocalUpdate.hpp>
 
 namespace stoma::ui {
 
@@ -19,7 +20,13 @@ void Window::updatesPage() {
     actions->addStretch();
     bases->addLayout(actions);
     auto* local = card(layout);
-    local->addWidget(label("Проверка без сети", "title"));
+    local->addWidget(label("База SHA-256", "title"));
+    local->addWidget(localState_ = label(""));
+    auto* importRow = new QHBoxLayout;
+    importRow->addWidget(installLocal_ = button("Установить пакет из файла", [this] { installPackage(); }));
+    importRow->addStretch();
+    local->addLayout(importRow);
+    local->addWidget(label("Используйте пакеты .ssupd только из доверенного источника. Программа проверяет версию, формат и контрольную сумму.", "hint"));
     local->addWidget(label("В комплект входят базы ClamAV, локальные контрольные суммы и правила эвристики. FreshClam получает обновления с серверов ClamAV. Файлы проверяются на этом компьютере.", "hint"));
     local->addWidget(label("ClamAV проверяет файлы до 100 МиБ. Если содержимое недоступно или достигнут лимит, проверьте сообщения в журнале.", "hint"));
     layout->addStretch();
@@ -31,6 +38,10 @@ void Window::status() {
     protectionState_->setText(monitorError_.isEmpty() ?
         (watching ? "Ожидаем изменения в выбранных папках" : "Наблюдение остановлено") : monitorError_);
     update_->setEnabled(!updating_ && !closing_);
+    installLocal_->setEnabled(!closing_ && !busy_ && !requested_ && !managing_);
+    localState_->setText(localError_.isEmpty() ?
+        QString("Версия %1  ·  %2").arg(localVersion_).arg(localVersion_ == 1 ? "Встроенные сигнатуры" : "Локальный пакет") :
+        localError_);
     updateProgress_->setVisible(updating_);
     quick_->setText(busy_ || requested_ ? "К проверке" : "Быстрая проверка");
     quick_->setEnabled(!closing_ && !managing_ && localError_.isEmpty());
@@ -76,11 +87,37 @@ void Window::status() {
         title = "Мониторинг включён";
         note = "Новые и изменённые файлы в выбранных папках проверяются автоматически.";
     } else {
-        title = "Сканер готов к работе";
+        title = "Мониторинг отключён";
         note = "Для автоматической проверки выберите папки в настройках мониторинга.";
     }
     heroTitle_->setText(title);
     heroText_->setText(note);
+}
+
+void Window::installPackage() {
+    const auto filename = QFileDialog::getOpenFileName(
+        this, "Выберите локальный пакет обновления", {}, "Обновление СтомаСтраж (*.ssupd)");
+    if (filename.isEmpty()) return;
+    if (!confirm(this, "Установить пакет из доверенного источника?\n\n" + filename +
+        "\n\nПроверка SHA-256 выявляет повреждение пакета, но не подтверждает личность отправителя.",
+        "Проверить и установить")) return;
+    const int previous = localVersion_;
+    manage("Локальная база SHA-256 обновлена.", [this, filename, previous] {
+        try {
+            auto result = installLocalUpdate(filePath(filename), app_ / "data" / "signatures.db", state_);
+            QMetaObject::invokeMethod(this, [this, previous, result] {
+                database_ = result.path;
+                localVersion_ = result.version;
+                localError_.clear();
+                recordEvent("AV400", QString("База SHA-256 · %1 → %2 · %3")
+                    .arg(previous).arg(localVersion_).arg(text(result.sha256)));
+            }, Qt::QueuedConnection);
+        } catch (const std::exception& e) {
+            const auto reason = text(e.what());
+            QMetaObject::invokeMethod(this, [this, reason] { recordEvent("AV401", reason); }, Qt::QueuedConnection);
+            throw;
+        }
+    });
 }
 
 void Window::checkUpdates() {

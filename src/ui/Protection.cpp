@@ -51,25 +51,7 @@ void Window::protectionPage() {
     watch_->setChecked(settings_.value("watch", !defaults.isEmpty()).toBool());
     folders->addWidget(label("Проверка начинается после завершения записи файла. Для работы в фоне сверните приложение в область уведомлений.", "hint"));
     folders->addStretch();
-    auto* schedule = tab("Расписание");
-    schedule->addWidget(scheduledScan_ = new QCheckBox("Запускать проверку каждый день"));
-    scheduledScan_->setChecked(settings_.value("schedule", false).toBool());
-    time_ = new QTimeEdit(settings_.value("time", QTime(19, 0)).toTime());
-    time_->setDisplayFormat("HH:mm");
-    schedule->addWidget(time_);
-    schedule->addWidget(label("Оставьте поле пустым для быстрой проверки или выберите папку.", "hint"));
-    auto* paths = new QHBoxLayout;
-    paths->addWidget(schedulePath_ = new QLineEdit(settings_.value("path").toString()), 1);
-    schedulePath_->setReadOnly(true);
-    schedulePath_->setPlaceholderText("Быстрая проверка");
-    paths->addWidget(button("Выбрать", [this] {
-        const auto dir = QFileDialog::getExistingDirectory(this, "Папка для ежедневной проверки");
-        if (!dir.isEmpty()) schedulePath_->setText(dir);
-    }));
-    paths->addWidget(button("Сбросить", [this] { schedulePath_->clear(); }));
-    schedule->addLayout(paths);
-    schedule->addWidget(label("Расписание действует, пока работает СтомаСтраж. Пропущенная проверка запускается при следующем старте.", "hint"));
-    schedule->addStretch();
+    schedulePage(tab("Расписание"));
     auto* general = tab("Параметры");
     general->addWidget(autoStart_ = new QCheckBox("Запускать в трее при входе в Windows"));
     autoStart_->setChecked(Background::autostartEnabled());
@@ -87,6 +69,13 @@ void Window::protectionPage() {
     workers_->setValue(settings_.value("workers", 0).toInt());
     general->addWidget(workers_);
     general->addWidget(label("Для меньшей нагрузки на диск выберите один поток. Фоновая проверка всегда использует один поток.", "hint"));
+    auto* risk = new QHBoxLayout;
+    risk->addWidget(label("Порог подозрения в баллах", "title"), 1);
+    risk->addWidget(threshold_ = new QSpinBox);
+    threshold_->setRange(10, 100);
+    threshold_->setValue(settings_.value("threshold", 50).toInt());
+    general->addLayout(risk);
+    general->addWidget(label("По умолчанию 50. Снижение порога увеличивает число предупреждений. Для изоляции всегда требуется подтверждение.", "hint"));
     general->addStretch();
     auto* exclusions = tab("Исключения");
     exclusions_ = folderList(exclusions, "Системные исключения", Background::systemExclusions());
@@ -132,9 +121,7 @@ void Window::savePreferences() {
     settings_.setValue("notify", notifications_->isChecked());
     settings_.setValue("autoUpdate", autoUpdate_->isChecked());
     settings_.setValue("workers", workers_->value());
-    settings_.setValue("schedule", scheduledScan_->isChecked());
-    settings_.setValue("time", time_->time());
-    settings_.setValue("path", schedulePath_->text());
+    settings_.setValue("threshold", threshold_->value());
     settings_.sync();
     if (settings_.status() != QSettings::NoError) {
         inform(this, "Ошибка сохранения настроек.");
@@ -168,16 +155,8 @@ void Window::configureBackground() {
             status();
         });
     }
-    QStringList targets;
-    if (!schedulePath_->text().isEmpty()) targets << schedulePath_->text();
-    scheduled_.reset();
-    background_.schedule(scheduledScan_->isChecked(), time_->time(), targets, [this](const QStringList& files) {
-        Job job{"По расписанию", {}};
-        if (files.empty()) job.targets = quickRoots();
-        else for (const auto& path : files) job.targets.push_back(filePath(path));
-        scheduled_ = std::move(job);
-        drainQueue();
-    });
+    if (background_.running()) recordEvent("Мониторинг", "Включён");
+    else if (!watch_->isChecked()) recordEvent("AV500", "Мониторинг отключён");
     status();
 }
 } // namespace stoma::ui

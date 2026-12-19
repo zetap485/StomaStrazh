@@ -38,11 +38,16 @@ jobs:
             $process = Start-Process -FilePath $path -ArgumentList $arguments -PassThru -Wait
             if ($process.ExitCode -ne 0) { throw "$path returned $($process.ExitCode)" }
           }
-          $dir = "$env:LOCALAPPDATA\Programs\StomaStrazh"
+          $dir = "$env:ProgramFiles\StomaStrazh"
           Invoke-CheckedProgram '.\StomaStrazh-Setup-x64.exe' @('/S')
           $env:STOMA_TEST_SCREEN = "$env:GITHUB_WORKSPACE\Home.png"
           Invoke-CheckedProgram "$dir\StomaStrazh.exe" @('--smoke-test', '--load-engine')
           Remove-Item Env:STOMA_TEST_SCREEN
+          $sample = Join-Path $env:RUNNER_TEMP 'stoma-lab3.bin'
+          [IO.File]::WriteAllBytes($sample, [Text.Encoding]::ASCII.GetBytes("StomaStrazh lab 3`n"))
+          $env:STOMA_TEST_THREAT = $sample
+          Invoke-CheckedProgram "$dir\StomaStrazh.exe" @('--smoke-test')
+          Remove-Item Env:STOMA_TEST_THREAT
           Expand-Archive .\StomaStrazh-Portable-x64.zip -DestinationPath .\portable
           Invoke-CheckedProgram '.\portable\StomaStrazh\StomaStrazh.exe' @('--smoke-test', '--load-engine')
           Set-Content "$dir\user.txt" 'preserve'

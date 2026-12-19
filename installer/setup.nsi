@@ -2,7 +2,7 @@
 Target amd64-unicode
 Unicode true
 ManifestSupportedOS all
-RequestExecutionLevel user
+RequestExecutionLevel admin
 SetCompressor /SOLID zlib
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
@@ -16,12 +16,11 @@ SetCompressor /SOLID zlib
 !define MUI_ICON "${APPICON}"
 !define MUI_UNICON "${APPICON}"
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\StomaStrazh.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Запустить СтомаСтраж"
+!define MUI_FINISHPAGE_TEXT "СтомаСтраж установлен. Откройте приложение через меню «Пуск». В настройках можно включить запуск при входе в Windows."
 
 Name "${NAME}"
 OutFile "${OUTPUT}"
-InstallDir "$LOCALAPPDATA\Programs\StomaStrazh"
+InstallDir "$PROGRAMFILES64\StomaStrazh"
 BrandingText "СтомаСтраж ${VERSION}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${NAME}"
@@ -32,7 +31,6 @@ VIAddVersionKey "LegalCopyright" "Разработчики СтомаСтраж"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
-!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -43,12 +41,13 @@ VIAddVersionKey "LegalCopyright" "Разработчики СтомаСтраж"
 Var PreviousDir
 
 Function .onInit
+  SetShellVarContext all
   SetRegView 64
   ${IfNot} ${AtLeastWin10}
     MessageBox MB_ICONSTOP "Для установки требуется Windows 10 или 11 x64." /SD IDOK
     Abort
   ${EndIf}
-  ReadRegStr $PreviousDir HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  ReadRegStr $PreviousDir HKLM "${UNINSTALL_KEY}" "InstallLocation"
   ${If} $PreviousDir != ""
     StrCpy $INSTDIR $PreviousDir
   ${EndIf}
@@ -93,32 +92,28 @@ Section "Приложение и локальные базы" Core
   File /r "${PAYLOAD}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\СтомаСтраж.lnk" "$INSTDIR\StomaStrazh.exe"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${NAME}"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\StomaStrazh.exe"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
-  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" ${SIZE_KB}
-  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
-  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${NAME}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\StomaStrazh.exe"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegDWORD HKLM "${UNINSTALL_KEY}" "EstimatedSize" ${SIZE_KB}
+  WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoRepair" 1
 SectionEnd
 
 Section "Ярлык на рабочем столе" Desktop
   CreateShortcut "$DESKTOP\СтомаСтраж.lnk" "$INSTDIR\StomaStrazh.exe"
 SectionEnd
 
-Section /o "Запуск при входе в Windows" Startup
-  WriteRegStr HKCU "${RUN_KEY}" "${PRODUCT}" '${RUN_COMMAND}'
-SectionEnd
-
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${Core} "Сканер, графический интерфейс, библиотеки и базы сигнатур для автономной проверки."
   !insertmacro MUI_DESCRIPTION_TEXT ${Desktop} "Открывать приложение с рабочего стола."
-  !insertmacro MUI_DESCRIPTION_TEXT ${Startup} "При входе в систему запускать приложение в области уведомлений."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
+  SetShellVarContext all
   SetRegView 64
   !insertmacro RequireClosed
   ReadRegStr $0 HKCU "${RUN_KEY}" "${PRODUCT}"
@@ -130,5 +125,5 @@ Section "Uninstall"
   !include "${MANIFEST}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
-  DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  DeleteRegKey HKLM "${UNINSTALL_KEY}"
 SectionEnd

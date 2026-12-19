@@ -1,5 +1,5 @@
 #include "Window.hpp"
-#include <stoma/SignatureEngine.hpp>
+#include <stoma/LocalUpdate.hpp>
 #include <stoma/Profiles.hpp>
 #include <stoma/TrafficReport.hpp>
 
@@ -175,9 +175,12 @@ Window::Window(const fs::path& directory, bool smoke)
       database_(app_ / "data" / "signatures.db"), storage_(directory),
       settings_(displayPath(directory / "preferences.ini"), QSettings::IniFormat), smoke_(smoke) {
     try {
-        SignatureEngine check(database_);
+        auto local = resolveLocalDatabase(database_, state_);
+        database_ = local.path;
+        localVersion_ = local.version;
     } catch (const std::exception& e) {
         localError_ = text(e.what());
+        storage_.event("AV302", localError_.toStdString());
     }
     setWindowTitle("СтомаСтраж");
     setMinimumSize(900, 630);
@@ -378,7 +381,7 @@ void Window::closeEvent(QCloseEvent* event) {
         return;
     }
     event->ignore();
-    if (tray_->isVisible() && (watch_->isChecked() || scheduledScan_->isChecked() || busy_ || updating_)) {
+    if (tray_->isVisible() && (watch_->isChecked() || background_.hasSchedules() || busy_ || updating_)) {
         hide();
         tray_->showMessage("СтомаСтраж", "Приложение продолжает работу. Для выхода откройте меню значка.");
     } else {

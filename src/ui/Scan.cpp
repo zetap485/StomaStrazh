@@ -151,6 +151,7 @@ void Window::start(Job job) {
     choices_->setEnabled(false);
     isolate_->setEnabled(false);
     ScanOptions options;
+    options.heuristicThreshold = std::clamp(settings_.value("threshold", 50).toInt(), 10, 100);
     options.workers = job.background ? 1u : settings_.value("workers", 0).toUInt();
     options.waitIfPaused = [this](std::stop_token token) {
         if (!paused_) return;
@@ -168,7 +169,7 @@ void Window::runScan(const Job& job, ScanOptions options, std::vector<fs::path> 
                      const std::shared_ptr<ClamEngine>& engine, std::stop_token stop) {
     ScanSummary summary;
     std::optional<Id> session;
-    QString error;
+    QString error, firstHit;
     if (engine) {
         options.extraCheck = [engine](const fs::path& path, std::stop_token) { return engine->scan(path); };
     }
@@ -176,12 +177,17 @@ void Window::runScan(const Job& job, ScanOptions options, std::vector<fs::path> 
         SignatureEngine signatures(database_);
         Scanner scanner(signatures, std::move(excluded), options);
         const auto mode = engine ? QString(" · Daily %1").arg(engine->version()) : QString(" · без ClamAV");
-        session = storage_.beginScan((job.name + mode).toStdString());
+        session = storage_.beginScan((job.name + QString(" · SHA v%1").arg(localVersion_) + mode).toStdString());
         QElapsedTimer elapsed;
         elapsed.start();
         qint64 last = -150;
         summary = scanner.scan(job.targets, [&](const ScanResult& item) {
             storage_.record(*session, item);
+            if (firstHit.isEmpty() && (item.status == ScanStatus::Threat || item.status == ScanStatus::Suspicious)) {
+                const auto kind = item.status == ScanStatus::Threat ? "Обнаружена угроза" : "Объект подозрительный";
+                firstHit = QString("%1 · %2\n%3\nФайл оставлен на месте. Для изоляции откройте результаты в журнале.")
+                    .arg(kind, displayPath(item.path), text(item.threatName.empty() ? item.reason : item.threatName));
+            }
             switch (item.status) {
             case ScanStatus::Threat: ++summary.threats; ++summary.scanned; break;
             case ScanStatus::Suspicious: ++summary.suspicious; ++summary.scanned; break;
@@ -215,7 +221,7 @@ void Window::runScan(const Job& job, ScanOptions options, std::vector<fs::path> 
         try { storage_.finishScan(*session, summary); }
         catch (const std::exception& e) { error = text(e.what()); }
     }
-    QMetaObject::invokeMethod(this, [this, summary, session, error, background = job.background] {
+    QMetaObject::invokeMethod(this, [this, summary, session, error, firstHit, background = job.background] {
         busy_ = false;
         foreground_ = false;
         choices_->setEnabled(true);
@@ -231,7 +237,7 @@ void Window::runScan(const Job& job, ScanOptions options, std::vector<fs::path> 
             }
         } else {
             scanTitle_->setText(!error.isEmpty() ? "Ошибка проверки" :
-                               summary.interrupted ? "Проверка остановлена" : "Проверка завершена");
+                               summary.interrupted ? "Проверка прервана пользователем" : "Проверка завершена");
             scanPath_->setText("Время проверки — " + duration(summary.durationSeconds));
             scanPath_->setToolTip("");
             scanStats_->setText(stats(summary));
@@ -246,8 +252,9 @@ void Window::runScan(const Job& job, ScanOptions options, std::vector<fs::path> 
         }
         if (!error.isEmpty()) handleError(error);
         else if (summary.threats || summary.suspicious) {
-            notify(QString("Угроз %1, подозрительных файлов %2. Подробности в журнале.")
-                 .arg(summary.threats).arg(summary.suspicious), true);
+            notify(firstHit, true);
+            if (!background) scanHint_->setText("Файлы оставлены на месте. Выберите обнаружение для помещения в карантин.");
+            if (!tray_->isVisible() && background && !closing_) inform(this, firstHit);
         } else if (!background) notify(scanTitle_->text() + ". " + stats(summary));
         refresh();
         checkExit();
@@ -290,9 +297,9 @@ void Window::drainQueue() {
             auto job = std::move(*requested_);
             requested_.reset();
             start(std::move(job));
-        } else if (scheduled_) {
-            auto job = std::move(*scheduled_);
-            scheduled_.reset();
+        } else if (!scheduled_.empty()) {
+            auto job = std::move(scheduled_.front());
+            scheduled_.pop_front();
             start(std::move(job));
         } else if (!pending_.empty()) {
             Job job{"Мониторинг", {}, true};

@@ -1,7 +1,7 @@
 #include "stoma/Background.hpp"
 
 #include <QCoreApplication>
-#include <QCryptographicHash>
+#include <sqlite3.h>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -396,6 +396,8 @@ struct Background::State {
     std::unique_ptr<Monitor> monitor;
     QTimer dispatch;
     QTimer scheduler;
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> scheduleDb{nullptr, sqlite3_close};
+    bool hasSchedules = false;
     Files deliver;
     Error report;
 
@@ -445,37 +447,146 @@ bool Background::running() const {
     return state_->monitor != nullptr;
 }
 
-void Background::schedule(bool enabled, QTime dailyTime, QStringList targets, Files onDue) {
+namespace {
+using StatementPtr = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+void checkScheduleDb(int rc) {
+    if (rc != SQLITE_OK && rc != SQLITE_DONE)
+        throw std::runtime_error("Не удалось прочитать или сохранить расписание. Проверьте права и свободное место.");
+}
+
+StatementPtr prepare(sqlite3* db, const char* sql) {
+    sqlite3_stmt* raw = nullptr;
+    checkScheduleDb(sqlite3_prepare_v2(db, sql, -1, &raw, nullptr));
+    return {raw, sqlite3_finalize};
+}
+
+void bindText(sqlite3_stmt* row, int field, const QString& value) {
+    const auto bytes = value.toUtf8();
+    checkScheduleDb(sqlite3_bind_text(row, field, bytes.constData(), bytes.size(), SQLITE_TRANSIENT));
+}
+
+bool validTask(const Schedule& task) {
+    return task.time.isValid() && task.days > 0 && task.days <= 127 &&
+        ((task.mode == Schedule::Folder && QDir::isAbsolutePath(task.path)) ||
+         task.mode == Schedule::Quick || task.mode == Schedule::Full);
+}
+
+// The last eligible date is the occurrence identifier. This avoids duplicate
+// dispatch after restarting, setting the clock back or skipping several days.
+QDate latestDue(const Schedule& task, const QDateTime& now) {
+    auto day = now.date();
+    if (now.time() < task.time) day = day.addDays(-1);
+    for (int i = 0; i < 7; ++i, day = day.addDays(-1))
+        if (task.days & (1 << (day.dayOfWeek() - 1))) return day;
+    return {};
+}
+}
+
+void Background::schedule(const QString& path, std::function<void(Schedule)> onDue, Error onError) {
     auto& timer = state_->scheduler;
     timer.stop();
     timer.disconnect();
-    QSettings settings;
-    const QString key = "Background/lastDue";
-    const QString config = "Background/scheduleId";
-    if (!enabled || !onDue || !dailyTime.isValid()) {
-        settings.remove(config);
-        return;
-    }
-    const auto id = QCryptographicHash::hash(
-        (dailyTime.toString(Qt::ISODateWithMs) + '\n' + targets.join('\n')).toUtf8(),
-        QCryptographicHash::Sha256);
-    if (settings.value(config).toByteArray() != id) {
-        const auto now = QDateTime::currentDateTime();
-        settings.setValue(key, now.time() < dailyTime ? now.date().addDays(-1) : now.date());
-        settings.setValue(config, id);
-    }
-    QObject::connect(&timer, &QTimer::timeout, &timer, [&timer, dailyTime, targets, onDue, key] {
-        timer.start(30000);
-        const auto now = QDateTime::currentDateTime();
-        const auto due = now.time() >= dailyTime ? now.date() : now.date().addDays(-1);
-        QSettings state;
-        if (state.value(key).toDate() < due) {
-            state.setValue(key, due);
-            state.sync();
-            onDue(targets);
+    sqlite3* db = nullptr;
+    auto rc = sqlite3_open_v2(path.toUtf8().constData(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+    state_->scheduleDb.reset(db);
+    checkScheduleDb(rc);
+    checkScheduleDb(sqlite3_exec(db, R"(
+        CREATE TABLE IF NOT EXISTS schedules(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, mode INTEGER NOT NULL, path TEXT NOT NULL,
+          days INTEGER NOT NULL, time TEXT NOT NULL, enabled INTEGER NOT NULL,
+          run_missed INTEGER NOT NULL, last_due TEXT NOT NULL, last_run TEXT NOT NULL DEFAULT ''
+        )
+    )", nullptr, nullptr, nullptr));
+    QObject::connect(&timer, &QTimer::timeout, &timer, [this, onDue, onError] {
+        state_->scheduler.start(30000);
+        try {
+            checkSchedules(QDateTime::currentDateTime(), onDue);
+        } catch (const std::exception& error) {
+            state_->scheduler.stop();
+            if (onError) onError(QString::fromUtf8(error.what()));
         }
     });
     timer.start(0);
+}
+
+QList<Schedule> Background::schedules() const {
+    auto statement = prepare(state_->scheduleDb.get(),
+        "SELECT id,mode,path,days,time,enabled,run_missed,last_due,last_run FROM schedules ORDER BY time,id");
+    auto* row = statement.get();
+    auto text = [row](int n) {
+        return QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(row, n)));
+    };
+    QList<Schedule> tasks;
+    int rc;
+    while ((rc = sqlite3_step(row)) == SQLITE_ROW) {
+        Schedule task;
+        task.id = sqlite3_column_int64(row, 0);
+        task.mode = static_cast<Schedule::Mode>(sqlite3_column_int(row, 1));
+        task.path = text(2);
+        task.days = sqlite3_column_int(row, 3);
+        task.time = QTime::fromString(text(4), "HH:mm");
+        task.enabled = sqlite3_column_int(row, 5) != 0;
+        task.runMissed = sqlite3_column_int(row, 6) != 0;
+        task.lastDue = QDate::fromString(text(7), Qt::ISODate);
+        task.lastRun = QDateTime::fromString(text(8), Qt::ISODate);
+        if (!validTask(task) || !task.lastDue.isValid())
+            throw std::runtime_error("Нарушена целостность расписания.");
+        tasks.push_back(task);
+    }
+    checkScheduleDb(rc);
+    state_->hasSchedules = std::any_of(tasks.begin(), tasks.end(), [](const auto& t) { return t.enabled; });
+    return tasks;
+}
+
+bool Background::hasSchedules() const {
+    return state_->hasSchedules && state_->scheduler.isActive();
+}
+
+void Background::saveSchedule(const Schedule& task) {
+    if (!validTask(task)) throw std::invalid_argument("Проверьте дни, время и профиль проверки.");
+    auto stmt = prepare(state_->scheduleDb.get(), task.id
+        ? "UPDATE schedules SET mode=?,path=?,days=?,time=?,enabled=?,run_missed=?,last_due=? WHERE id=?"
+        : "INSERT INTO schedules(mode,path,days,time,enabled,run_missed,last_due) VALUES(?,?,?,?,?,?,?)");
+    auto* row = stmt.get();
+    checkScheduleDb(sqlite3_bind_int(row, 1, task.mode));
+    bindText(row, 2, task.path);
+    checkScheduleDb(sqlite3_bind_int(row, 3, task.days));
+    bindText(row, 4, task.time.toString("HH:mm"));
+    checkScheduleDb(sqlite3_bind_int(row, 5, task.enabled));
+    checkScheduleDb(sqlite3_bind_int(row, 6, task.runMissed));
+    bindText(row, 7, latestDue(task, QDateTime::currentDateTime()).toString(Qt::ISODate));
+    if (task.id) checkScheduleDb(sqlite3_bind_int64(row, 8, task.id));
+    checkScheduleDb(sqlite3_step(row));
+    schedules();
+}
+
+void Background::removeSchedule(qint64 id) {
+    auto stmt = prepare(state_->scheduleDb.get(), "DELETE FROM schedules WHERE id=?");
+    checkScheduleDb(sqlite3_bind_int64(stmt.get(), 1, id));
+    checkScheduleDb(sqlite3_step(stmt.get()));
+    schedules();
+}
+
+void Background::checkSchedules(const QDateTime& now, const std::function<void(Schedule)>& onDue) {
+    for (auto task : schedules()) {
+        if (!task.enabled) continue;
+        const auto due = latestDue(task, now);
+        if (due <= task.lastDue) continue;
+        const bool currentMinute = now.date() == due && task.time.secsTo(now.time()) < 60;
+        const bool dispatch = task.runMissed || currentMinute;
+        if (dispatch) task.lastRun = now;
+        auto update = prepare(state_->scheduleDb.get(),
+            "UPDATE schedules SET last_due=?,last_run=? WHERE id=? AND enabled=1 AND last_due=?");
+        bindText(update.get(), 1, due.toString(Qt::ISODate));
+        bindText(update.get(), 2, task.lastRun.toString(Qt::ISODate));
+        checkScheduleDb(sqlite3_bind_int64(update.get(), 3, task.id));
+        bindText(update.get(), 4, task.lastDue.toString(Qt::ISODate));
+        checkScheduleDb(sqlite3_step(update.get()));
+        if (dispatch && sqlite3_changes(state_->scheduleDb.get()) == 1) {
+            task.lastDue = due;
+            onDue(task);
+        }
+    }
 }
 
 bool Background::setAutostart(bool enabled) {
