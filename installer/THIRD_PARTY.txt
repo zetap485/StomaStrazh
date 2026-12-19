@@ -1,0 +1,16 @@
+СтомаСтраж • сторонние компоненты
+
+Графический интерфейс использует динамические библиотеки Qt 6 (Qt Project,
+The Qt Company и участники проекта) по GNU LGPL v3. Тексты лицензий Qt
+включены в licenses/qt6-base. Библиотеки можно заменять совместимыми сборками.
+Исходные тексты Qt доступны на https://download.qt.io/archive/qt/.
+Сборка для Windows использует библиотеки MSYS2 UCRT64.
+Исходники и рецепты сборки https://github.com/msys2/MINGW-packages
+Архивы пакетов https://repo.msys2.org/mingw/ucrt64/
+Лицензии зависимостей лежат в каталоге licenses.
+
+ClamAV и FreshClam предоставлены Cisco Systems, Inc. и участниками проекта.
+Сведения о версии, источнике и контрольных суммах находятся в engine/SOURCES.txt.
+Условия лицензий включены в engine/COPYING.txt и engine/COPYING/.
+Библиотека UnRAR имеет отдельную лицензию в engine/COPYING/COPYING.unrar.
+SQLite распространяется как общественное достояние. https://sqlite.org/

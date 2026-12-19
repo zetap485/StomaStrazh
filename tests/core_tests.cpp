@@ -6,7 +6,11 @@
 #include <windows.h>
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <set>
+#include <thread>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -217,6 +221,83 @@ void testCancellation(const fs::path& root, SignatureEngine& signatures) {
             "active cancellation failed to return partial statistics");
 }
 
+void testHeuristics(const fs::path& root, SignatureEngine& signatures) {
+    Scanner scanner(signatures);
+    const auto masked = root / "Temp" / "report.PDF.ExE";
+    writeFile(masked, "safe fixture");
+    auto result = scanner.scanFile(masked);
+    require(result.status == ScanStatus::Suspicious && result.heuristicScore == 80 &&
+            result.code == "AV200" && !result.reason.empty(), "double extension was not explained");
+    require(readFile(masked) == "safe fixture", "heuristic modified input");
+
+    // A safe 68-byte fixture containing only the two PE markers used by the rule.
+    std::string markers(68, '\0');
+    markers[0] = 'M';
+    markers[1] = 'Z';
+    markers[60] = 64;
+    markers[64] = 'P';
+    markers[65] = 'E';
+    const auto image = root / "scan.jpg";
+    writeFile(image, markers);
+    result = scanner.scanFile(image);
+    require(result.status == ScanStatus::Suspicious && result.heuristicScore == 50,
+            "executable masquerading as an image was missed");
+    markers[63] = static_cast<char>(255);
+    writeFile(image, markers);
+    require(scanner.scanFile(image).status == ScanStatus::Clean, "invalid PE offset accepted");
+
+    ScanOptions options;
+    options.heuristicThreshold = 90;
+    Scanner strict(signatures, {}, options);
+    require(strict.scanFile(masked).status == ScanStatus::Clean, "threshold ignored");
+    writeFile(masked, fixture);
+    require(scanner.scanFile(masked).status == ScanStatus::Threat, "heuristics overrode exact match");
+}
+
+void testParallel(const fs::path& root, SignatureEngine& signatures) {
+    const auto dir = root / "parallel";
+    for (int i = 0; i < 80; ++i) writeFile(dir / std::to_string(i), "clean");
+    writeFile(dir / "skip", "clean");
+    writeFile(dir / "known", fixture);
+    writeFile(dir / "also-known", "other engine");
+    writeFile(dir / "broken", "external error");
+    std::atomic_int active = 0, peak = 0, calls = 0, pauses = 0;
+    ScanOptions options;
+    options.workers = 3;
+    options.waitIfPaused = [&](std::stop_token) { ++pauses; };
+    options.extraCheck = [&](const fs::path& file, std::stop_token) -> std::optional<std::string> {
+        ++calls;
+        const int n = ++active;
+        int previous = peak;
+        while (previous < n && !peak.compare_exchange_weak(previous, n)) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        --active;
+        if (file.filename() == "also-known") return "Test.Clam";
+        if (file.filename() == "broken") throw std::runtime_error("engine timeout");
+        return {};
+    };
+    Scanner scanner(signatures, {dir / "skip"}, options);
+    const auto caller = std::this_thread::get_id();
+    std::set<fs::path> paths;
+    const auto result = scanner.scan({dir / "0", dir, dir}, [&](const ScanResult& item) {
+        require(std::this_thread::get_id() == caller, "worker called receiver");
+        require(paths.insert(item.path).second, "duplicate result");
+    });
+    require(peak > 1 && peak <= 3 && !active && pauses > 0, "pool or pause hook failed");
+    require(calls == 82 && result.scanned == 82 && result.threats == 2 &&
+            result.errors == 1 && result.skipped == 1, "wrong external engine result or root deduplication");
+
+    // The external engine must not be allowed to combine its verdict with a stale digest.
+#ifndef _WIN32
+    options.extraCheck = [&](const fs::path& file, std::stop_token) -> std::optional<std::string> {
+        writeFile(file, "changed during scan");
+        return {};
+    };
+    require(Scanner(signatures, {}, options).scanFile(dir / "0").status == ScanStatus::Error,
+            "concurrent replacement reported CLEAN");
+#endif
+}
+
 void testInvalidDatabase(const fs::path& root) {
     const auto missing = root / "absent.sqlite";
     const auto damaged = root / "damaged.sqlite";
@@ -249,7 +330,8 @@ int main(int argc, char** argv) {
             using Test = void (*)(const fs::path&, SignatureEngine&);
             const std::map<std::string, Test> tests{
                 {"signature", testSignature}, {"hashing", testHashing}, {"traversal", testTraversal},
-                {"path_boundaries", testPathBoundaries}, {"read_errors", testReadErrors}, {"cancellation", testCancellation}};
+                {"path_boundaries", testPathBoundaries}, {"read_errors", testReadErrors}, {"cancellation", testCancellation},
+                {"heuristics", testHeuristics}, {"parallel", testParallel}};
             tests.at(scenario)(temp.root, signatures);
         }
     } catch (const std::exception& error) {

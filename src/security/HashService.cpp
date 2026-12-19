@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
-#include <vector>
+
 
 #ifdef _WIN32
 #include <windows.h>
@@ -110,13 +110,15 @@ struct CloseHash {
 class Sha256 {
 public:
     Sha256() {
-        BCRYPT_ALG_HANDLE provider{};
-        if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&provider, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
-            throw std::runtime_error("Не удалось открыть поставщик SHA-256.");
-        }
-        provider_.reset(provider);
+        static thread_local auto provider = [] {
+            BCRYPT_ALG_HANDLE handle{};
+            if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&handle, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+                throw std::runtime_error("Не удалось открыть поставщик SHA-256.");
+            }
+            return std::unique_ptr<void, CloseProvider>(handle);
+        }();
         BCRYPT_HASH_HANDLE hash{};
-        if (!BCRYPT_SUCCESS(BCryptCreateHash(provider_.get(), &hash, nullptr, 0, nullptr, 0, 0))) {
+        if (!BCRYPT_SUCCESS(BCryptCreateHash(provider.get(), &hash, nullptr, 0, nullptr, 0, 0))) {
             throw std::runtime_error("Не удалось начать вычисление SHA-256.");
         }
         hash_.reset(hash);
@@ -137,7 +139,6 @@ public:
     }
 
 private:
-    std::unique_ptr<void, CloseProvider> provider_;
     std::unique_ptr<void, CloseHash> hash_;
 };
 
@@ -234,29 +235,33 @@ private:
 
 } // namespace
 
-std::string sha256File(const std::filesystem::path& path, std::stop_token stop) {
+std::string sha256File(const std::filesystem::path& path, std::stop_token stop, const FileChecks& checks) {
     checkStop(stop);
     InputFile input(path);
     Sha256 hash;
     // Use the original size to bound work when a file grows during a scan.
     auto remaining = input.size();
-    std::vector<unsigned char> buffer(static_cast<std::size_t>(
-        std::min<std::uint64_t>(remaining, blockSize)));
+    thread_local auto buffer = std::make_unique_for_overwrite<unsigned char[]>(blockSize);
+    if (remaining == 0 && checks.inspectHeader) checks.inspectHeader({});
+    bool firstBlock = true;
     while (remaining > 0) {
         checkStop(stop);
-        auto capacity = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
-        auto count = input.read(buffer.data(), capacity);
-        if (count == 0) {
-            changedFile();
+        const auto capacity = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, blockSize));
+        std::size_t count = 0;
+        while (count < capacity) {
+            const auto part = input.read(buffer.get() + count, capacity - count);
+            if (part == 0) changedFile();
+            count += part;
         }
-        hash.update(buffer.data(), count);
+        hash.update(buffer.get(), count);
+        if (firstBlock && checks.inspectHeader) checks.inspectHeader({buffer.get(), count});
+        firstBlock = false;
         remaining -= count;
     }
     unsigned char extra;
     if (input.read(&extra, 1) != 0) {
         changedFile();
     }
-    input.verify(path);
     checkStop(stop);
     constexpr char hex[] = "0123456789abcdef";
     std::string result;
@@ -265,6 +270,9 @@ std::string sha256File(const std::filesystem::path& path, std::stop_token stop) 
         result.push_back(hex[byte >> 4]);
         result.push_back(hex[byte & 0x0f]);
     }
+    if (checks.inspectDigest) checks.inspectDigest(result);
+    input.verify(path);
+    checkStop(stop);
     return result;
 }
 

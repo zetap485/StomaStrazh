@@ -30,10 +30,12 @@ void requestInterrupt(int) {
 }
 
 void usage(std::ostream& out) {
-    out << "СтомаСтраж — проверка по локальной базе SHA-256\n"
+    out << "СтомаСтраж — локальные сигнатуры и эвристика\n"
         << "  stomastrazh --db БАЗА [--exclude ПУТЬ]... [--] ПУТЬ...\n"
         << "  stomastrazh --db БАЗА [--exclude ПУТЬ]... --quick\n"
         << "  stomastrazh --db БАЗА [--exclude ПУТЬ]... --full\n"
+        << "  --workers N    Число рабочих потоков от 1 до 8 (автоматически до 4)\n"
+        << "  --quiet        Только обнаружения, ошибки и итог\n"
         << "  --quick   Загрузки, рабочий стол и временный каталог\n"
         << "  --full    Локальные фиксированные диски Windows\n"
         << "  Ctrl+C    Остановить и вывести промежуточный итог\n";
@@ -46,6 +48,8 @@ struct Options {
     std::vector<fs::path> exclusions;
     std::vector<fs::path> targets;
     Mode mode = Mode::Selected;
+    unsigned workers = 0;
+    bool quiet = false;
 };
 
 Options parse(const std::vector<fs::path>& args) {
@@ -57,6 +61,14 @@ Options parse(const std::vector<fs::path>& args) {
             options.targets.push_back(arg);
         } else if (arg == "--") {
             onlyPaths = true;
+        } else if (arg == "--quiet") {
+            options.quiet = true;
+        } else if (arg == "--workers") {
+            if (++i == args.size() || args[i].native().size() != 1 ||
+                args[i].native()[0] < '1' || args[i].native()[0] > '8') {
+                throw std::invalid_argument("Укажите число потоков от 1 до 8.");
+            }
+            options.workers = static_cast<unsigned>(args[i].native()[0] - '0');
         } else if (arg == "--db" || arg == "--exclude") {
             if (++i == args.size() || args[i].empty())
                 throw std::invalid_argument("После параметра требуется путь.");
@@ -88,6 +100,7 @@ Options parse(const std::vector<fs::path>& args) {
 
 std::string_view label(stoma::ScanStatus status) {
     switch (status) {
+    case stoma::ScanStatus::Suspicious: return "SUSPICIOUS";
     case stoma::ScanStatus::Clean:   return "CLEAN";
     case stoma::ScanStatus::Threat:  return "THREAT";
     case stoma::ScanStatus::Error:   return "ERROR";
@@ -118,6 +131,7 @@ void printResult(const stoma::ScanResult& result) {
               << printable(std::string_view(reinterpret_cast<const char*>(path.data()), path.size()));
     for (const auto* field : {&result.sha256, &result.threatName, &result.code, &result.reason})
         if (!field->empty()) std::cout << '\t' << printable(*field);
+    if (result.heuristicScore) std::cout << "\tБаллы: " << result.heuristicScore;
     std::cout << '\n';
 }
 
@@ -133,7 +147,9 @@ int run(const std::vector<fs::path>& args) {
         if (options.targets.empty()) throw std::runtime_error("Нет доступных каталогов для проверки.");
 
         stoma::SignatureEngine signatures(options.database);
-        stoma::Scanner scanner(signatures, options.exclusions);
+        stoma::ScanOptions settings;
+        settings.workers = options.workers;
+        stoma::Scanner scanner(signatures, options.exclusions, settings);
         std::stop_source cancellation;
         std::signal(SIGINT, requestInterrupt);
         // Translate the signal into cooperative cancellation outside the handler.
@@ -147,14 +163,20 @@ int run(const std::vector<fs::path>& args) {
             }
         });
         std::cout << "AV100 Проверка запущена\n";
-        auto summary = scanner.scan(options.targets, printResult, cancellation.get_token());
+        auto summary = scanner.scan(options.targets, [&](const stoma::ScanResult& result) {
+            if (!options.quiet || (result.status != stoma::ScanStatus::Clean &&
+                                   result.status != stoma::ScanStatus::Skipped)) {
+                printResult(result);
+            }
+        }, cancellation.get_token());
         std::cout << "AV101 " << (summary.interrupted ? "Проверка прервана пользователем" : "Проверка завершена")
                   << ". Проверено: " << summary.scanned << ", угроз: " << summary.threats
+                  << ", подозрительных: " << summary.suspicious
                   << ", пропущено: " << summary.skipped << ", ошибок: " << summary.errors
                   << ", время: " << std::fixed << std::setprecision(3) << summary.durationSeconds << " с\n";
         if (summary.interrupted) return 130;
         if (summary.errors) return 2;
-        return summary.threats ? 1 : 0;
+        return (summary.threats || summary.suspicious) ? 1 : 0;
     } catch (const std::exception& error) {
         std::cerr << "Ошибка: " << printable(error.what()) << '\n';
         return 2;

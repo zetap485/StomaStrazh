@@ -1,4 +1,4 @@
-"""Создать SQLite-базу с двумя безопасными контрольными сигнатурами."""
+"""Создать SQLite-базу с контрольными сигнатурами SS и EICAR."""
 
 import argparse
 import hashlib
@@ -16,6 +16,8 @@ def make_demo(directory: Path, sample: bool) -> None:
     created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     records = [
         (hashlib.sha256(SAMPLE).hexdigest(), "StomaStrazh.Test.Lab3", "StomaStrazh", 1, created_at),
+        ("d91f2a5cfc91775985fa31e7168a7757c2af54a8057cd709e3e40278ba2d62b6",
+         "СтомаСтраж.УчебнаяУгроза", "SS", 1, created_at),
         (EICAR_SHA256, "EICAR-Test-File", "EICAR", 1, created_at),
     ]
     with closing(sqlite3.connect(directory / "signatures.db")) as db, db:
