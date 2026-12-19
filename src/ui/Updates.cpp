@@ -43,8 +43,8 @@ void Window::status() {
         QString("Версия %1  ·  %2").arg(localVersion_).arg(localVersion_ == 1 ? "Встроенные сигнатуры" : "Локальный пакет") :
         localError_);
     updateProgress_->setVisible(updating_);
-    quick_->setText(busy_ || requested_ ? "К проверке" : "Быстрая проверка");
-    quick_->setEnabled(!closing_ && !managing_ && localError_.isEmpty());
+    mainScan_->setText(busy_ || requested_ ? "К проверке" : defaultScanText);
+    mainScan_->setEnabled(!closing_ && !managing_ && localError_.isEmpty());
     const auto version = engine_ ? QString("Daily %1").arg(engine_->version()) :
         (initialLoad_ ? QString("Загрузка…") : QString("Недоступны"));
     version_->setText(version);
@@ -67,7 +67,7 @@ void Window::status() {
         note = localError_;
     } else if (initialLoad_) {
         title = "Подготовка баз";
-        note = "Можно выбрать файлы. Проверка начнётся после загрузки сигнатур.";
+        note = "Выберите проверку. Она начнётся после загрузки сигнатур.";
     } else if (busy_) {
         title = foreground_ ? "Идёт проверка" : "Фоновая проверка";
         note = "Результаты сохраняются в журнале.";

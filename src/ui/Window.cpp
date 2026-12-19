@@ -1,6 +1,5 @@
 #include "Window.hpp"
 #include <stoma/LocalUpdate.hpp>
-#include <stoma/Profiles.hpp>
 #include <stoma/TrafficReport.hpp>
 
 namespace stoma::ui {
@@ -275,9 +274,9 @@ void Window::homePage() {
     content->addWidget(heroText_ = label("", "heroText"));
     content->addStretch();
     auto* actions = new QHBoxLayout;
-    actions->addWidget(quick_ = button("Быстрая проверка", [this] {
+    actions->addWidget(mainScan_ = button(defaultScanText, [this] {
         if (busy_ || requested_) go(Scan);
-        else start({"Быстрая", quickRoots()});
+        else startDefaultScan();
     }, "light"));
     actions->addWidget(button("Выбрать режим", [this] { go(Scan); }, "ghost"));
     actions->addStretch();
@@ -303,6 +302,7 @@ void Window::homePage() {
     recent->addWidget(lastTime_ = label("", "hint"));
     recent->addWidget(lastStats_ = label(""));
     auto* foot = new QHBoxLayout;
+    foot->addWidget(button("Расписание", [this] { openSchedules(); }));
     foot->addWidget(button("Проверить обновления", [this] { go(Updates); }));
     foot->addWidget(button("Анализ файла PCAP", [this] { openTrafficReport(this); }));
     foot->addStretch();

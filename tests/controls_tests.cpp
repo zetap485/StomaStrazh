@@ -1,4 +1,7 @@
 #include "Window.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <iostream>
@@ -26,6 +29,113 @@ struct ControlTest {
             QThread::msleep(5);
         }
         require(!window.busy_ && window.choices_->isEnabled(), "scan controls did not recover");
+    }
+
+    static QPushButton* findButton(QWidget* parent, const QString& caption) {
+        for (auto* control : parent->findChildren<QPushButton*>())
+            if (control->text() == caption) return control;
+        return nullptr;
+    }
+
+    static void profiles() {
+        QTemporaryDir root;
+        require(root.isValid(), "profile directory unavailable");
+        const auto profile = filePath(root.filePath("profile"));
+        const auto first = root.filePath("Архив");
+        const auto second = root.filePath("Фото");
+        require(QDir().mkpath(first) && QDir().mkpath(second), "folder creation failed");
+        {
+            Window window(profile, true);
+            window.show();
+#ifdef _WIN32
+            require(window.mainScan_->text() == "Проверить весь ПК", "wrong Windows home action");
+            auto* full = findButton(window.choices_, "Проверить весь ПК");
+            require(full && full->objectName() == "primary", "full scan is not the primary mode");
+            std::vector<fs::path> expected;
+            for (const auto& drive : QDir::drives()) {
+                auto path = filePath(drive.absoluteFilePath());
+                if (GetDriveTypeW(path.c_str()) == DRIVE_FIXED) expected.push_back(path);
+            }
+            require(!expected.empty(), "no fixed drive available for Windows test");
+            // Verify both buttons without ever reading the contents of the runner's disks.
+            window.initialLoad_ = true;
+            for (auto* control : {window.mainScan_, full}) {
+                bool listed = false;
+                QTimer::singleShot(0, &window, [&] {
+                    auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                    if (!box) return;
+                    listed = std::all_of(expected.begin(), expected.end(), [&](const auto& path) {
+                        return box->text().contains(displayPath(path), Qt::CaseInsensitive);
+                    });
+                    for (auto* b : box->buttons()) {
+                        if (box->buttonRole(b) == QMessageBox::AcceptRole) { b->click(); return; }
+                    }
+                    box->reject();
+                });
+                control->click();
+                require(listed && window.requested_ && window.requested_->name == "Полная" &&
+                        window.requested_->targets == expected && !window.busy_, "wrong full scan drive list");
+                window.stop_->click();
+            }
+            window.initialLoad_ = false;
+            std::cout << "Verified full scan selection for " << expected.size() << " fixed drive(s)" << std::endl;
+#endif
+            window.navigation_[Window::Scan]->click();
+            auto add = [&](QPushButton* action, const QString& path, const QString& day, QTime time) {
+                require(action && action->isVisible(), "missing folder schedule button");
+                bool correct = false;
+                QTimer::singleShot(0, &window, [&] {
+                    auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                    if (!dialog) return;
+                    auto* mode = dialog->findChild<QComboBox*>("scheduleMode");
+                    auto* field = dialog->findChild<QLineEdit*>("schedulePath");
+                    auto* clock = dialog->findChild<QTimeEdit*>("scheduleTime");
+                    auto* save = findButton(dialog, "Сохранить задание");
+                    if (!mode || mode->currentIndex() != Schedule::Folder || !field ||
+                        !field->isVisible() || !clock || !save) { dialog->reject(); return; }
+                    field->setText(path);
+                    clock->setTime(time);
+                    for (auto* choice : dialog->findChildren<QCheckBox*>()) {
+                        if (choice->text().size() == 2) {
+                            choice->setChecked(choice->text() == day);
+                            correct |= choice->isChecked();
+                        }
+                    }
+                    if (correct) save->click();
+                    else dialog->reject();
+                });
+                action->click();
+                require(correct && window.scheduleTable_->isVisible(), "schedule editor did not open");
+            };
+            add(findButton(&window, "Расписание для папки"), first, "Пн", {8, 30});
+            add(findButton(window.scheduleTab_, "Задание для папки"), second, "Сб", {19, 15});
+            require(window.scheduleTable_->rowCount() == 2, "expected two scheduled folders");
+#ifdef _WIN32
+            bool fullByDefault = false;
+            QTimer::singleShot(0, &window, [&] {
+                auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                if (!dialog) return;
+                auto* mode = dialog->findChild<QComboBox*>("scheduleMode");
+                fullByDefault = mode && mode->currentIndex() == Schedule::Full;
+                dialog->reject();
+            });
+            auto* create = findButton(window.scheduleTab_, "Добавить");
+            require(create, "missing new schedule button");
+            create->click();
+            require(fullByDefault, "default schedule should target all fixed drives");
+#endif
+        }
+        Window reopened(profile, true);
+        reopened.show();
+        auto* schedules = findButton(&reopened, "Расписание");
+        require(schedules, "missing schedule shortcut");
+        schedules->click();
+        const auto tasks = reopened.background_.schedules();
+        require(reopened.scheduleTable_->isVisible() && tasks.size() == 2 &&
+            tasks[0].mode == Schedule::Folder && tasks[0].path == first && tasks[0].days == 1 &&
+            tasks[0].time == QTime(8, 30) && tasks[1].mode == Schedule::Folder &&
+            tasks[1].path == second && tasks[1].days == 32 && tasks[1].time == QTime(19, 15),
+            "folder-specific settings lost on restart");
     }
 
     static void run() {
@@ -156,7 +266,8 @@ int main(int argc, char** argv) {
     app.setOrganizationName("StomaStrazhTest");
     app.setQuitOnLastWindowClosed(false);
     try {
-        stoma::ui::ControlTest::run();
+        if (app.arguments().contains("--profiles")) stoma::ui::ControlTest::profiles();
+        else stoma::ui::ControlTest::run();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

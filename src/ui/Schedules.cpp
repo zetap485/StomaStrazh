@@ -4,7 +4,12 @@
 namespace stoma::ui {
 namespace {
 const QStringList weekdays{"Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"};
-const QStringList profiles{"Быстрая", "Выборочная", "Полная"};
+// Keep the order aligned with Schedule::Mode and the existing SQLite rows.
+const QStringList profiles{"Быстрая", "Папка или диск", "Весь компьютер"};
+
+QString targetText(const Schedule& task) {
+    return task.mode == Schedule::Folder ? QDir::toNativeSeparators(task.path) : profiles[task.mode];
+}
 
 QString daysText(int mask) {
     if (mask == 127) return "Ежедневно";
@@ -24,12 +29,14 @@ bool editSchedule(QWidget* owner, Schedule& item) {
     layout->setSpacing(14);
     auto* row = new QHBoxLayout;
     auto* mode = new QComboBox;
+    mode->setObjectName("scheduleMode");
     mode->addItems(profiles);
 #ifndef _WIN32
     mode->removeItem(Schedule::Full);
 #endif
     mode->setCurrentIndex(item.mode);
     auto* time = new QTimeEdit(item.time);
+    time->setObjectName("scheduleTime");
     time->setDisplayFormat("HH:mm");
     row->addWidget(label("Проверка"));
     row->addWidget(mode, 1);
@@ -41,6 +48,7 @@ bool editSchedule(QWidget* owner, Schedule& item) {
     auto* pathRow = new QHBoxLayout(folder);
     pathRow->setContentsMargins(0, 0, 0, 0);
     auto* path = new QLineEdit(item.path);
+    path->setObjectName("schedulePath");
     path->setPlaceholderText("Выберите папку или диск");
     path->setReadOnly(true);
     pathRow->addWidget(path, 1);
@@ -56,6 +64,7 @@ bool editSchedule(QWidget* owner, Schedule& item) {
     });
 
     auto* days = new QHBoxLayout;
+    days->addWidget(label("Дни недели"));
     std::array<QCheckBox*, 7> choices{};
     for (int i = 0; i < 7; ++i) {
         choices[i] = new QCheckBox(weekdays[i]);
@@ -96,7 +105,6 @@ bool editSchedule(QWidget* owner, Schedule& item) {
 
 void Window::schedulePage(QVBoxLayout* page) {
     auto* actions = new QHBoxLayout;
-    actions->addWidget(label("Задания", "title"), 1);
     page->addLayout(actions);
     scheduleTable_ = table({"Проверка", "Дни", "Время", "Включено", "Запуск"}, 0);
     scheduleTable_->setColumnWidth(1, 150);
@@ -104,14 +112,12 @@ void Window::schedulePage(QVBoxLayout* page) {
     scheduleTable_->setColumnWidth(3, 92);
     scheduleTable_->setColumnWidth(4, 135);
     page->addWidget(scheduleTable_);
-    page->addWidget(label("Задания сохраняются сразу и выполняются по местному времени, пока СтомаСтраж работает. Для работы в фоне включите автозапуск.", "hint"));
+    page->addWidget(label("Для каждой папки можно задать свои дни и время. Проверки идут по местному времени, пока СтомаСтраж работает. Можно свернуть его в трей.", "hint"));
 
     auto populate = [this] {
         scheduleTable_->setRowCount(0);
         for (const auto& task : background_.schedules()) {
-            const auto title = task.mode == Schedule::Folder
-                ? profiles[task.mode] + " · " + QDir::toNativeSeparators(task.path) : profiles[task.mode];
-            addRow(scheduleTable_, {title, daysText(task.days), task.time.toString("HH:mm"),
+            addRow(scheduleTable_, {targetText(task), daysText(task.days), task.time.toString("HH:mm"),
                 task.enabled ? "Да" : "Нет", task.lastRun.isValid() ? task.lastRun.toString("dd.MM.yy HH:mm") : "—"});
             scheduleTable_->item(scheduleTable_->rowCount() - 1, 0)->setData(Qt::UserRole, task.id);
         }
@@ -121,16 +127,22 @@ void Window::schedulePage(QVBoxLayout* page) {
         handleError(error);
     };
     try {
-        background_.schedule(displayPath(state_ / "schedules.sqlite"), [this, populate](const Schedule& task) {
+        background_.schedule(displayPath(state_ / "schedules.sqlite"), [this, populate, report](const Schedule& task) {
             if (closing_) return;
-            Job job{"По расписанию · " + profiles[task.mode], {}};
-            if (task.mode == Schedule::Quick) job.targets = quickRoots();
-            else if (task.mode == Schedule::Full) job.targets = fullRoots();
-            else job.targets = {filePath(task.path)};
-            scheduled_.push_back(std::move(job));
-            drainQueue();
+            Job job{"По расписанию · " + targetText(task), {}};
+            try {
+                if (task.mode == Schedule::Quick) job.targets = quickRoots();
+                else if (task.mode == Schedule::Full) job.targets = fullRoots();
+                else job.targets = {filePath(task.path)};
+                start(std::move(job));
+            } catch (const std::exception& e) {
+                // A failed drive lookup must not stop the timer for independent folder jobs.
+                report(targetText(task) + " · " + text(e.what()));
+            }
             populate();
-        }, report);
+        }, report, [this] {
+            return !closing_ && !busy_ && !initialLoad_ && !managing_ && !requested_ && localError_.isEmpty();
+        });
         if (settings_.value("schedule", false).toBool() && background_.schedules().isEmpty()) {
             Schedule legacy;
             legacy.path = settings_.value("path").toString();
@@ -144,33 +156,42 @@ void Window::schedulePage(QVBoxLayout* page) {
         page->addWidget(label(text(e.what()), "hint"));
         return;
     }
-    auto change = [this, populate, report](bool create, bool remove) {
+    enum class Change { Add, AddFolder, Edit, Remove };
+    auto change = [this, populate, report](Change action) {
         try {
             Schedule task;
-            if (!create) {
+            if (action == Change::AddFolder) task.mode = Schedule::Folder;
+#ifdef _WIN32
+            if (action == Change::Add) task.mode = Schedule::Full;
+#endif
+            if (action == Change::Edit || action == Change::Remove) {
                 if (scheduleTable_->currentRow() < 0) { inform(this, "Выберите задание."); return; }
                 auto id = scheduleTable_->item(scheduleTable_->currentRow(), 0)->data(Qt::UserRole).toLongLong();
                 for (const auto& current : background_.schedules())
                     if (current.id == id) { task = current; break; }
                 if (!task.id) { populate(); return; }
             }
-            if (remove) {
+            if (action == Change::Remove) {
                 if (!confirm(this, "Удалить выбранное задание из расписания?", "Удалить")) return;
                 background_.removeSchedule(task.id);
             } else {
                 if (!editSchedule(this, task)) return;
                 background_.saveSchedule(task);
             }
-            recordEvent(remove ? "Задание удалено" : "Задание сохранено",
-                        profiles[task.mode] + " · " + daysText(task.days) + " · " + task.time.toString("HH:mm"));
+            const QString result = action == Change::Remove ? "Задание удалено" : "Задание сохранено";
+            recordEvent(result, targetText(task) + " · " + daysText(task.days) + " · " + task.time.toString("HH:mm"));
+            statusBar()->showMessage(result, 4000);
             populate();
         } catch (const std::exception& e) {
             report(text(e.what()));
         }
     };
-    actions->addWidget(button("Добавить", [change]{ change(true, false); }, "primary"));
-    actions->addWidget(button("Изменить", [change]{ change(false, false); }));
-    actions->addWidget(button("Удалить", [change]{ change(false, true); }));
-    connect(scheduleTable_, &QTableWidget::cellDoubleClicked, this, [change](int, int){ change(false, false); });
+    addFolderSchedule_ = [change]{ change(Change::AddFolder); };
+    actions->addWidget(button("Добавить", [change]{ change(Change::Add); }, "primary"));
+    actions->addWidget(button("Задание для папки", addFolderSchedule_));
+    actions->addStretch();
+    actions->addWidget(button("Изменить", [change]{ change(Change::Edit); }));
+    actions->addWidget(button("Удалить", [change]{ change(Change::Remove); }));
+    connect(scheduleTable_, &QTableWidget::cellDoubleClicked, this, [change](int, int){ change(Change::Edit); });
 }
 } // namespace stoma::ui

@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QSettings>
+#include <QSet>
 #include <QTimer>
 
 #include <algorithm>
@@ -396,6 +397,8 @@ struct Background::State {
     std::unique_ptr<Monitor> monitor;
     QTimer dispatch;
     QTimer scheduler;
+    QSet<qint64> waiting;
+    std::function<bool()> canStart;
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> scheduleDb{nullptr, sqlite3_close};
     bool hasSchedules = false;
     Files deliver;
@@ -482,7 +485,10 @@ QDate latestDue(const Schedule& task, const QDateTime& now) {
 }
 }
 
-void Background::schedule(const QString& path, std::function<void(Schedule)> onDue, Error onError) {
+void Background::schedule(const QString& path, std::function<void(Schedule)> onDue, Error onError,
+                          std::function<bool()> canStart) {
+    state_->canStart = std::move(canStart);
+    state_->waiting.clear();
     auto& timer = state_->scheduler;
     timer.stop();
     timer.disconnect();
@@ -507,6 +513,13 @@ void Background::schedule(const QString& path, std::function<void(Schedule)> onD
         }
     });
     timer.start(0);
+}
+
+bool Background::resumeSchedules() {
+    if (state_->waiting.isEmpty() || !state_->scheduler.isActive()) return false;
+    if (state_->canStart && !state_->canStart()) return false;
+    state_->scheduler.start(0);
+    return true;
 }
 
 QList<Schedule> Background::schedules() const {
@@ -557,6 +570,7 @@ void Background::saveSchedule(const Schedule& task) {
     bindText(row, 7, latestDue(task, QDateTime::currentDateTime()).toString(Qt::ISODate));
     if (task.id) checkScheduleDb(sqlite3_bind_int64(row, 8, task.id));
     checkScheduleDb(sqlite3_step(row));
+    state_->waiting.remove(task.id);
     schedules();
 }
 
@@ -564,16 +578,24 @@ void Background::removeSchedule(qint64 id) {
     auto stmt = prepare(state_->scheduleDb.get(), "DELETE FROM schedules WHERE id=?");
     checkScheduleDb(sqlite3_bind_int64(stmt.get(), 1, id));
     checkScheduleDb(sqlite3_step(stmt.get()));
+    state_->waiting.remove(id);
     schedules();
 }
 
 void Background::checkSchedules(const QDateTime& now, const std::function<void(Schedule)>& onDue) {
     for (auto task : schedules()) {
+        const bool alreadyWaiting = state_->waiting.remove(task.id);
         if (!task.enabled) continue;
         const auto due = latestDue(task, now);
         if (due <= task.lastDue) continue;
         const bool currentMinute = now.date() == due && task.time.secsTo(now.time()) < 60;
-        const bool dispatch = task.runMissed || currentMinute;
+        const bool dispatch = task.runMissed || currentMinute || alreadyWaiting;
+        // A full scan can occupy the engine for hours. Don't consume a due date
+        // until a worker is free. On restart runMissed still applies normally.
+        if (dispatch && state_->canStart && !state_->canStart()) {
+            state_->waiting.insert(task.id);
+            continue;
+        }
         if (dispatch) task.lastRun = now;
         auto update = prepare(state_->scheduleDb.get(),
             "UPDATE schedules SET last_due=?,last_run=? WHERE id=? AND enabled=1 AND last_due=?");

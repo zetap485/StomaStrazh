@@ -28,9 +28,14 @@ QListWidget* folderList(QVBoxLayout* page, const QString& heading, const QString
 }
 }
 
+void Window::openSchedules() {
+    settingsTabs_->setCurrentWidget(scheduleTab_);
+    go(Protection);
+}
+
 void Window::protectionPage() {
     auto* box = card(pages_[Protection]);
-    auto* tabs = new QTabWidget;
+    auto* tabs = settingsTabs_ = new QTabWidget;
     box->addWidget(tabs);
     auto tab = [&](const QString& name) {
         auto* panel = new QWidget;
@@ -51,7 +56,9 @@ void Window::protectionPage() {
     watch_->setChecked(settings_.value("watch", !defaults.isEmpty()).toBool());
     folders->addWidget(label("Проверка начинается после завершения записи файла. Для работы в фоне сверните приложение в область уведомлений.", "hint"));
     folders->addStretch();
-    schedulePage(tab("Расписание"));
+    auto* schedules = tab("Расписание");
+    scheduleTab_ = schedules->parentWidget();
+    schedulePage(schedules);
     auto* general = tab("Параметры");
     general->addWidget(autoStart_ = new QCheckBox("Запускать в трее при входе в Windows"));
     autoStart_->setChecked(Background::autostartEnabled());

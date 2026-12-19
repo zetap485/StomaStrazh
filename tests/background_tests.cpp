@@ -71,6 +71,66 @@ void monitoring(const QString& root, bool nestedTest) {
     require(!waitUntil([&] { return !events.isEmpty(); }, 500), "late delivery after stop");
 }
 
+void independentFolders(const QString& root) {
+    using stoma::Schedule;
+    stoma::Background background;
+    const auto database = root + "/independent.sqlite";
+    bool free = false;
+    QStringList calls;
+    auto ready = [&] { return free; };
+    auto receive = [&](Schedule task) { calls.push_back(task.path); };
+    auto fail = [](const QString& message) { throw std::runtime_error(message.toStdString()); };
+    background.schedule(database, receive, fail, ready);
+
+    Schedule first;
+    first.mode = Schedule::Folder;
+    first.path = root + "/Фото";
+    first.days = 1; // Monday
+    first.time = QTime(8, 30);
+    first.runMissed = false;
+    background.saveSchedule(first);
+    Schedule second = first;
+    second.days = 4; // Wednesday
+    second.time = QTime(19, 15);
+    second.path = root + "/Архив";
+    second.runMissed = true;
+    background.saveSchedule(second);
+
+    const auto tasks = background.schedules();
+    const QDateTime monday(tasks[0].lastDue.addDays(7), first.time);
+    free = true;
+    background.checkSchedules(monday.addSecs(-60), receive);
+    calls.clear();
+    free = false;
+    // The full scan lasts past the scheduled minute. Do not lose the folder task.
+    background.checkSchedules(monday, receive);
+    require(calls.isEmpty() && !background.schedules()[0].lastRun.isValid(), "busy task falsely marked as run");
+    free = true;
+    require(background.resumeSchedules(), "no folder waiting behind full scan");
+    background.checkSchedules(monday.addSecs(3600), receive);
+    require(calls == QStringList{first.path}, "delayed folder did not start or wrong folder chosen");
+    const QDateTime wednesday(monday.date().addDays(2), second.time);
+    background.checkSchedules(wednesday.addSecs(-1), receive);
+    require(calls.size() == 1, "folder started early");
+    free = false;
+    background.checkSchedules(wednesday, receive);
+    require(calls.size() == 1, "second folder dispatched while busy");
+    // Simulate exit while waiting. The catch-up option should still work.
+    background.schedule(database, receive, fail, ready);
+    free = true;
+    background.checkSchedules(wednesday.addSecs(120), receive);
+    background.checkSchedules(wednesday.addSecs(150), receive);
+    require(calls == QStringList{first.path, second.path}, "restart lost or repeated folder scan");
+
+    free = false;
+    background.checkSchedules(monday.addDays(7), receive);
+    background.removeSchedule(tasks[0].id);
+    free = true;
+    require(!background.resumeSchedules(), "deleted folder remains queued");
+    background.checkSchedules(monday.addDays(7).addSecs(90), receive);
+    require(calls.size() == 2, "deleted folder scanned");
+}
+
 void schedule(const QString& root) {
     using stoma::Schedule;
     stoma::Background background;
@@ -136,6 +196,7 @@ int main(int argc, char** argv) {
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
         monitoring(directory.path(), !application.arguments().contains("--direct"));
         schedule(directory.path());
+        independentFolders(directory.path());
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

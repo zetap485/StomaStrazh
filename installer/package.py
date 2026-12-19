@@ -13,7 +13,7 @@ import pefile
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = "StomaStrazh"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 WINDOWS_DLLS = set("""
 advapi32 authz bcrypt bcryptprimitives comctl32 comdlg32 crypt32 d3d9 d3d11 d3d12
 dnsapi dwmapi dwrite dxgi gdi32 imm32 iphlpapi kernel32 mpr mscms msvcrt netapi32

@@ -37,7 +37,10 @@ public:
     bool running() const;
 
     // Scheduling is independent of monitoring. stop() only stops monitoring.
-    void schedule(const QString& database, std::function<void(Schedule)> onDue, Error onError);
+    void schedule(const QString& database, std::function<void(Schedule)> onDue, Error onError,
+                  std::function<bool()> canStart = {});
+    // Wake deferred schedules before processing lower-priority file events.
+    bool resumeSchedules();
     QList<Schedule> schedules() const;
     bool hasSchedules() const;
     void saveSchedule(const Schedule& task);

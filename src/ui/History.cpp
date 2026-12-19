@@ -187,7 +187,7 @@ void Window::refresh() {
                                       [](const Session& s) { return !s.finished.empty(); });
         if (last == sessions_.end()) {
             lastTime_->setText("Завершённых проверок пока нет");
-            lastStats_->setText("Запустите быструю проверку или выберите файлы и папки.");
+            lastStats_->setText("Для регулярных проверок откройте «Расписание» и задайте дни и время.");
         } else {
             lastTime_->setText(text(last->type) + "   ·   " + text(last->finished) +
                                "   ·   " + duration(last->summary.durationSeconds) + "   ·   " + text(last->status));

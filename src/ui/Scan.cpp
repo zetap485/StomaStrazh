@@ -28,13 +28,36 @@ QString verdict(ScanStatus status) {
     return {};
 }
 
+void Window::startDefaultScan() {
+#ifdef _WIN32
+    auto roots = fullRoots();
+    if (roots.empty()) {
+        handleError("Нет доступных локальных дисков для полной проверки.");
+        return;
+    }
+    QStringList names;
+    for (const auto& root : roots) names << displayPath(root);
+    if (!confirm(this, "Проверить все локальные диски?\n\n" + names.join("    ") +
+        "\n\nПроверка может занять несколько часов. Её можно приостановить или остановить. "
+        "Съёмные и сетевые диски, ссылки и исключения не входят в полную проверку.", "Начать")) return;
+    start({"Полная", std::move(roots)});
+#else
+    start({"Быстрая", quickRoots()});
+#endif
+}
+
 void Window::scanPage() {
     auto* layout = pages_[Scan];
     auto* options = card(layout);
     options->addWidget(choices_ = new QWidget);
     auto* buttons = new QHBoxLayout(choices_);
     buttons->setContentsMargins(0, 0, 0, 0);
-    buttons->addWidget(button("Быстрая", [this] { start({"Быстрая", quickRoots()}); }, "primary"));
+#ifdef _WIN32
+    buttons->addWidget(button(defaultScanText, [this] { startDefaultScan(); }, "primary"));
+    buttons->addWidget(button("Быстрая", [this] { start({"Быстрая", quickRoots()}); }));
+#else
+    buttons->addWidget(button("Быстрая", [this] { startDefaultScan(); }, "primary"));
+#endif
     buttons->addWidget(button("Выбрать файлы", [this] {
         auto paths = QFileDialog::getOpenFileNames(this, "Выберите файлы для проверки");
         if (paths.empty()) return;
@@ -47,13 +70,13 @@ void Window::scanPage() {
                         QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
         if (!dir.isEmpty()) start({"Выборочная", {filePath(dir)}});
     }));
-#ifdef _WIN32
-    buttons->addWidget(button("Полная", [this] {
-        if (!confirm(this, "Проверить все локальные диски? Это может занять длительное время.", "Начать")) return;
-        try { start({"Полная", fullRoots()}); }
-        catch (const std::exception& e) { handleError(text(e.what())); }
+    auto* schedule = new QHBoxLayout;
+    schedule->addWidget(label("Для каждой папки можно выбрать свои дни и время проверки.", "hint"), 1);
+    schedule->addWidget(button("Расписание для папки", [this] {
+        openSchedules();
+        if (addFolderSchedule_) addFolderSchedule_();
     }));
-#endif
+    options->addLayout(schedule);
     options->addWidget(scanHint_ = label("", "hint"));
     auto* heading = new QHBoxLayout;
     heading->addWidget(scanTitle_ = label("Готово к проверке", "title"), 1);
@@ -66,7 +89,11 @@ void Window::scanPage() {
     progress_->setTextVisible(false);
     progress_->setRange(0, 0);
     progress_->hide();
+#ifdef _WIN32
+    options->addWidget(scanPath_ = label("Полная проверка охватывает локальные диски. Быстрая проверяет загрузки, рабочий стол и временные файлы.", "hint"));
+#else
     options->addWidget(scanPath_ = label("Быстрая проверка охватывает загрузки, рабочий стол и временные файлы.", "hint"));
+#endif
     scanPath_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     options->addWidget(scanStats_ = label(""));
     auto* reports = card(layout, 1);
@@ -297,11 +324,7 @@ void Window::drainQueue() {
             auto job = std::move(*requested_);
             requested_.reset();
             start(std::move(job));
-        } else if (!scheduled_.empty()) {
-            auto job = std::move(scheduled_.front());
-            scheduled_.pop_front();
-            start(std::move(job));
-        } else if (!pending_.empty()) {
+        } else if (!background_.resumeSchedules() && !pending_.empty()) {
             Job job{"Мониторинг", {}, true};
             while (!pending_.empty() && job.targets.size() < 128) {
                 auto first = pending_.begin();

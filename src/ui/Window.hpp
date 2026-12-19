@@ -9,7 +9,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
-#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -69,7 +68,9 @@ private:
     std::condition_variable_any pauseCondition_;
     std::atomic_bool paused_{false};
     std::jthread scanWorker_, updateWorker_, fileWorker_;
-    std::deque<Job> scheduled_;
+    Action addFolderSchedule_;
+    QTabWidget* settingsTabs_ = nullptr;
+    QWidget* scheduleTab_ = nullptr;
     std::optional<Job> requested_;
     EventFilter eventFilter_;
     int localVersion_ = 0;
@@ -91,7 +92,7 @@ private:
            *quarantineCount_, *scanTitle_, *scanPath_, *scanStats_, *historyHint_, *version_, *upStatus_,
            *signatureCount_, *protectionState_, *isolationHint_, *scanHint_;
     QProgressBar *progress_, *updateProgress_;
-    QPushButton *quick_, *pause_, *stop_, *isolate_, *restore_, *remove_, *update_, *details_;
+    QPushButton *mainScan_, *pause_, *stop_, *isolate_, *restore_, *remove_, *update_, *details_;
     QWidget* choices_;
     QTableWidget *hits_, *quarantine_, *history_, *events_;
     QCheckBox *watch_, *autoUpdate_, *autoStart_, *notifications_;
@@ -104,6 +105,13 @@ private:
     void createLayout();
     void homePage();
     void scanPage();
+    void openSchedules();
+    void startDefaultScan();
+#ifdef _WIN32
+    static constexpr auto defaultScanText = "Проверить весь ПК";
+#else
+    static constexpr auto defaultScanText = "Быстрая проверка";
+#endif
     void journalPage();
     void quarantinePage();
     void protectionPage();
