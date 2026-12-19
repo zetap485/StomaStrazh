@@ -1,4 +1,4 @@
-; Assemble with package.py. Each uninstall entry comes from the staged payload.
+﻿; Assemble with package.py. Each uninstall entry comes from the staged payload.
 Target amd64-unicode
 Unicode true
 ManifestSupportedOS all
@@ -16,7 +16,8 @@ SetCompressor /SOLID zlib
 !define MUI_ICON "${APPICON}"
 !define MUI_UNICON "${APPICON}"
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_TEXT "СтомаСтраж установлен. Откройте приложение через меню «Пуск». В настройках можно включить запуск при входе в Windows."
+!define MUI_WELCOMEPAGE_TITLE "Установка СтомаСтраж"
+!define MUI_WELCOMEPAGE_TEXT "Мастер установит СтомаСтраж и локальные базы сигнатур.$\r$\n$\r$\nЕсли программа уже запущена, выберите «Завершить работу» в меню значка рядом с часами.$\r$\n$\r$\nНажмите «Далее», чтобы продолжить."
 
 Name "${NAME}"
 OutFile "${OUTPUT}"
@@ -30,15 +31,45 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "Разработчики СтомаСтраж"
 
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_COMPONENTSPAGE_NODESC
+!define MUI_PAGE_HEADER_TEXT "Ярлык на рабочем столе"
+!define MUI_PAGE_HEADER_SUBTEXT "Выберите параметры установки СтомаСтраж."
+!define MUI_COMPONENTSPAGE_TEXT_COMPLIST "Компоненты"
+!define MUI_COMPONENTSPAGE_TEXT_TOP "Ярлык в меню «Пуск» будет создан автоматически. Оставьте галочку, чтобы добавить ярлык на рабочий стол всех пользователей."
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE "СтомаСтраж установлен"
+!define MUI_FINISHPAGE_TEXT "Выберите «СтомаСтраж» в меню «Пуск» или откройте StomaStrazh.exe в папке$\r$\n$INSTDIR"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_TEXT "Показать программу в папке"
+!define MUI_FINISHPAGE_RUN_FUNCTION ShowInstalledFile
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE "СтомаСтраж удалён"
 !insertmacro MUI_UNPAGE_FINISH
 !insertmacro MUI_LANGUAGE "Russian"
 
 Var PreviousDir
+
+; Do not launch the scanner with the elevated installer token.
+Function ShowInstalledFile
+  Exec '"$WINDIR\explorer.exe" /select,"$INSTDIR\StomaStrazh.exe"'
+FunctionEnd
+
+; The 1.0.0 Windows builder interpreted the UTF-8 product name as CP1252.
+; Only remove the two fixed names when upgrading that specific build.
+Function RemoveLegacyLinks
+  ${If} $PreviousDir == $INSTDIR
+    ReadRegStr $0 HKLM "${UNINSTALL_KEY}" "DisplayVersion"
+    ReadRegStr $1 HKLM "${UNINSTALL_KEY}" "DisplayName"
+    ${If} $0 == "1.0.0"
+    ${AndIf} $1 == "Ð¡Ñ‚Ð¾Ð¼Ð°Ð¡Ñ‚Ñ€Ð°Ð¶"
+      Delete "$SMPROGRAMS\$1.lnk"
+      Delete "$DESKTOP\$1.lnk"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 Function .onInit
   SetShellVarContext all
@@ -91,7 +122,13 @@ Section "Приложение и локальные базы" Core
   SetOutPath "$INSTDIR"
   File /r "${PAYLOAD}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\СтомаСтраж.lnk" "$INSTDIR\StomaStrazh.exe"
+  ClearErrors
+  CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\StomaStrazh.exe"
+  ${If} ${Errors}
+    MessageBox MB_ICONEXCLAMATION "Не удалось создать ярлык в меню «Пуск». Откройте $INSTDIR\StomaStrazh.exe." /SD IDOK
+  ${Else}
+    Call RemoveLegacyLinks
+  ${EndIf}
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${NAME}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\StomaStrazh.exe"
@@ -103,14 +140,13 @@ Section "Приложение и локальные базы" Core
   WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoRepair" 1
 SectionEnd
 
-Section "Ярлык на рабочем столе" Desktop
-  CreateShortcut "$DESKTOP\СтомаСтраж.lnk" "$INSTDIR\StomaStrazh.exe"
+Section "Создать ярлык на рабочем столе" Desktop
+  ClearErrors
+  CreateShortcut "$DESKTOP\${NAME}.lnk" "$INSTDIR\StomaStrazh.exe"
+  ${If} ${Errors}
+    MessageBox MB_ICONEXCLAMATION "Не удалось создать ярлык на рабочем столе. Откройте $INSTDIR\StomaStrazh.exe." /SD IDOK
+  ${EndIf}
 SectionEnd
-
-!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${Core} "Сканер, графический интерфейс, библиотеки и базы сигнатур для автономной проверки."
-  !insertmacro MUI_DESCRIPTION_TEXT ${Desktop} "Открывать приложение с рабочего стола."
-!insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
   SetShellVarContext all
@@ -120,8 +156,8 @@ Section "Uninstall"
   ${If} $0 == '${RUN_COMMAND}'
     DeleteRegValue HKCU "${RUN_KEY}" "${PRODUCT}"
   ${EndIf}
-  Delete "$SMPROGRAMS\СтомаСтраж.lnk"
-  Delete "$DESKTOP\СтомаСтраж.lnk"
+  Delete "$SMPROGRAMS\${NAME}.lnk"
+  Delete "$DESKTOP\${NAME}.lnk"
   !include "${MANIFEST}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

@@ -40,6 +40,27 @@ jobs:
           }
           $dir = "$env:ProgramFiles\StomaStrazh"
           Invoke-CheckedProgram '.\StomaStrazh-Setup-x64.exe' @('/S')
+          $name = 'СтомаСтраж'
+          $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\StomaStrazh'
+          $setup = (Get-Item '.\StomaStrazh-Setup-x64.exe').VersionInfo
+          if ($entry.DisplayName -cne $name -or $setup.ProductName -cne $name) {
+            throw "Incorrect Russian name in the installer or registry"
+          }
+          if ($entry.InstallLocation -ne $dir -or $entry.DisplayVersion -ne $setup.ProductVersion) {
+            throw 'Unexpected installation directory or version'
+          }
+          $shell = New-Object -ComObject WScript.Shell
+          $folders = @('CommonPrograms', 'CommonDesktopDirectory')
+          $links = foreach ($folder in $folders) {
+            $link = Join-Path ([Environment]::GetFolderPath($folder)) "$name.lnk"
+            if (!(Test-Path -LiteralPath $link -PathType Leaf)) { throw "Shortcut missing in $folder" }
+            $shortcut = $shell.CreateShortcut($link)
+            if ($shortcut.TargetPath -ne "$dir\StomaStrazh.exe" -or $shortcut.Arguments) {
+              throw "Incorrect shortcut target in $folder"
+            }
+            Write-Host "Verified $link -> $($shortcut.TargetPath)"
+            $link
+          }
           $env:STOMA_TEST_SCREEN = "$env:GITHUB_WORKSPACE\Home.png"
           Invoke-CheckedProgram "$dir\StomaStrazh.exe" @('--smoke-test', '--load-engine')
           Remove-Item Env:STOMA_TEST_SCREEN
@@ -52,6 +73,9 @@ jobs:
           Invoke-CheckedProgram '.\portable\StomaStrazh\StomaStrazh.exe' @('--smoke-test', '--load-engine')
           Set-Content "$dir\user.txt" 'preserve'
           Invoke-CheckedProgram "$dir\Uninstall.exe" @('/S')
+          foreach ($link in $links) {
+            if (Test-Path -LiteralPath $link) { throw "Shortcut left behind $link" }
+          }
           if (Test-Path "$dir\StomaStrazh.exe") { throw 'Program still installed' }
           if ((Get-Content "$dir\user.txt") -ne 'preserve') { throw 'Uninstall affected unrelated files' }
       - uses: actions/upload-artifact@v4

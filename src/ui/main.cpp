@@ -6,7 +6,7 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("StomaStrazh");
     app.setOrganizationName("StomaStrazh");
-    app.setApplicationVersion("1.0");
+    app.setApplicationVersion(STOMA_VERSION);
     app.setApplicationDisplayName("СтомаСтраж");
     app.setWindowIcon(QIcon(QCoreApplication::applicationDirPath() + "/data/icon.png"));
     app.setStyle("Fusion");

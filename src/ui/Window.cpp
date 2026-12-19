@@ -250,7 +250,7 @@ void Window::createLayout() {
     }
     side->addStretch();
     side->addWidget(button("О программе", [this] {
-        inform(this, "СтомаСтраж 1.0\n\nЛокальная проверка файлов по SHA-256, эвристическим признакам и базам ClamAV. Фоновая проверка реагирует на изменения в выбранных папках и не блокирует запуск файлов.\n\nДанные приложения и карантин\n" + displayPath(state_));
+        inform(this, "СтомаСтраж " + QCoreApplication::applicationVersion() + "\n\nЛокальная проверка файлов по SHA-256, эвристическим признакам и базам ClamAV. Фоновая проверка реагирует на изменения в выбранных папках и не блокирует запуск файлов.\n\nДанные приложения и карантин\n" + displayPath(state_));
     }));
     row->addWidget(rail);
     row->addWidget(stack_, 1);

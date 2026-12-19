@@ -13,7 +13,7 @@ import pefile
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = "StomaStrazh"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 WINDOWS_DLLS = set("""
 advapi32 authz bcrypt bcryptprimitives comctl32 comdlg32 crypt32 d3d9 d3d11 d3d12
 dnsapi dwmapi dwrite dxgi gdi32 imm32 iphlpapi kernel32 mpr mscms msvcrt netapi32
@@ -110,7 +110,7 @@ def write_manifest(stage, manifest):
             entries.append(f'Delete "$INSTDIR\\{relative}"')
         else:
             directories.append(f'RMDir "$INSTDIR\\{relative}"')
-    manifest.write_text("\n".join(entries + directories[::-1]) + "\n", encoding="utf-8")
+    manifest.write_text("\n".join(entries + directories[::-1]) + "\n", encoding="utf-8-sig")
 
 
 def package(options):
@@ -131,7 +131,7 @@ def package(options):
             "SIZE_KB": size // 1024, "PAYLOAD": stage / "*", "MANIFEST": manifest,
         }
         subprocess.run([
-            options.makensis, f"{flag}V2",
+            options.makensis, f"{flag}V2", f"{flag}INPUTCHARSET", "UTF8",
             *(f"{flag}D{name}={value}" for name, value in defines.items()),
             str(ROOT / "installer/setup.nsi"),
         ], check=True)
